@@ -3,12 +3,17 @@
 // an offscreen page because the MV3 service worker has no DOMParser.
 //
 // MPD parsing / TTML timestamp helpers (localName, expandSegmentTimeline,
-// findSubtitleTracks, substituteTemplate, parseTtmlTime, byteDecoder, pad) are
+// findSubtitleTracks, substituteTemplate, parseTtmlTime, formatTimestamp,
+// byteDecoder) are
 // defined in dash-ttml-utils.js, loaded before this file in tv2-offscreen.html.
 
-const DEBUG = true;
+const DEBUG = globalThis.TEKSTIV_DEBUG === true; // set in debug-config.js
 const debug = (...args) => { if (DEBUG) console.log("[TV2 offscreen]", ...args); };
 const warn = (...args) => { if (DEBUG) console.warn("[TV2 offscreen]", ...args); };
+
+const SEGMENT_FETCH_CONCURRENCY = 4;
+const SEGMENT_FETCH_ATTEMPTS = 3;
+const SEGMENT_RETRY_DELAYS_MS = [500, 1500];
 
 function extractTtmlDocument(buffer) {
   const text = byteDecoder.decode(new Uint8Array(buffer));
@@ -93,17 +98,9 @@ function ttmlToCues(documents) {
   return unique;
 }
 
-function formatVttTime(seconds) {
-  const milliseconds = Math.max(0, Math.round(seconds * 1000));
-  const hours = Math.floor(milliseconds / 3_600_000);
-  const minutes = Math.floor((milliseconds % 3_600_000) / 60_000);
-  const secs = Math.floor((milliseconds % 60_000) / 1000);
-  return `${pad(hours)}:${pad(minutes)}:${pad(secs)}.${pad(milliseconds % 1000, 3)}`;
-}
-
 function cuesToVtt(cues) {
   const body = cues
-    .map(([begin, end, text]) => `${formatVttTime(begin)} --> ${formatVttTime(end)}\n${text}`)
+    .map(([begin, end, text]) => `${formatTimestamp(begin)} --> ${formatTimestamp(end)}\n${text}`)
     .join("\n\n");
   return `WEBVTT\n\n${body}${cues.length ? "\n" : ""}`;
 }
@@ -129,26 +126,68 @@ async function extractTv2Subtitles(mpdUrl, language, tabId) {
   const total = track.times.length;
   debug("using track", { language: track.language, id: track.representationId, segments: total });
 
-  const documents = [];
-  for (let index = 0; index < total; index += 1) {
+  // Fetch a few segments at a time; results are stored by index so the
+  // documents keep manifest order regardless of which fetch finishes first.
+  const documentsByIndex = new Array(total).fill(null);
+  let nextIndex = 0;
+  let done = 0;
+
+  const fetchSegment = async index => {
     const relative = substituteTemplate(track.mediaTemplate, track.representationId, track.times[index]);
     const url = new URL(relative, track.baseUrl).href;
 
-    const segmentResponse = await fetch(url, { cache: "no-store" });
-    if (!segmentResponse.ok) {
-      warn("segment fetch failed", { url, status: segmentResponse.status });
-      continue;
+    // Same policy as the DR segment fetcher in background.js: retry transient
+    // failures, skip segments the server says don't exist, and fail the whole
+    // extraction rather than silently leaving a hole in the subtitles.
+    let lastProblem = "";
+    for (let attempt = 1; attempt <= SEGMENT_FETCH_ATTEMPTS; attempt += 1) {
+      try {
+        const segmentResponse = await fetch(url, { cache: "no-store" });
+        if (segmentResponse.ok) {
+          documentsByIndex[index] = extractTtmlDocument(await segmentResponse.arrayBuffer());
+          return;
+        }
+        const status = segmentResponse.status;
+        if (status >= 400 && status < 500 && status !== 408 && status !== 429) {
+          warn("segment not available, skipping", { url, status });
+          return;
+        }
+        lastProblem = `HTTP ${status}`;
+      } catch (error) {
+        lastProblem = error?.message || String(error);
+      }
+
+      if (attempt < SEGMENT_FETCH_ATTEMPTS) {
+        warn("segment fetch failed, retrying", { url, attempt, lastProblem });
+        await new Promise(resolve => setTimeout(resolve, SEGMENT_RETRY_DELAYS_MS[attempt - 1] ?? 1500));
+      }
     }
+    throw new Error(`Subtitle segment ${index + 1}/${total} could not be fetched after ${SEGMENT_FETCH_ATTEMPTS} attempts (${lastProblem}).`);
+  };
 
-    const xmlText = extractTtmlDocument(await segmentResponse.arrayBuffer());
-    if (xmlText) documents.push(xmlText);
+  let failed = false;
+  const worker = async () => {
+    while (nextIndex < total && !failed) {
+      const index = nextIndex;
+      nextIndex += 1;
+      try {
+        await fetchSegment(index);
+      } catch (error) {
+        failed = true; // stop the other workers from fetching further segments
+        throw error;
+      }
 
-    if (tabId != null) {
-      chrome.runtime.sendMessage({ target: "background", type: "TV2_PROGRESS", tabId, done: index + 1, total })
-        .catch(() => {});
+      done += 1;
+      if (tabId != null) {
+        chrome.runtime.sendMessage({ target: "background", type: "TV2_PROGRESS", tabId, done, total })
+          .catch(() => {});
+      }
     }
-  }
+  };
 
+  await Promise.all(Array.from({ length: Math.min(SEGMENT_FETCH_CONCURRENCY, total) }, worker));
+
+  const documents = documentsByIndex.filter(Boolean);
   if (!documents.length) throw new Error("No readable TTML documents were found in the segments.");
 
   const cues = ttmlToCues(documents);

@@ -141,7 +141,8 @@ function pad(value, size = 2) {
   return String(value).padStart(size, "0");
 }
 
-function formatTtmlTime(seconds) {
+// HH:MM:SS.mmm — valid as both a TTML clock time and a WebVTT timestamp.
+function formatTimestamp(seconds) {
   const milliseconds = Math.max(0, Math.round(seconds * 1000));
   const hours = Math.floor(milliseconds / 3_600_000);
   const minutes = Math.floor((milliseconds % 3_600_000) / 60_000);

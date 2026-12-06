@@ -2,7 +2,7 @@
   if (window.__subHunterBridge) return;
   window.__subHunterBridge = true;
 
-  const DEBUG = true;
+  const DEBUG = globalThis.TEKSTIV_DEBUG === true; // set in debug-config.js
 
   const debug = (...args) => {
     if (DEBUG) console.log("[DR VTT bridge]", ...args);

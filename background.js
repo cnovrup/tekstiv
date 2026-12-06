@@ -1,5 +1,6 @@
 const DR_PAGE_PATH_PREFIXES = ["/drtv/", "/tv/"];
-const DEBUG = true;
+importScripts("debug-config.js");
+const DEBUG = globalThis.TEKSTIV_DEBUG === true; // set in debug-config.js
 const FIRST_SEGMENT_NUMBER = 0;
 const SUBTITLE_TRACK_FROM = "/subtitles/Foreign-";
 const SUBTITLE_TRACK_TO = "/subtitles/Foreign_HardOfHearing-";
@@ -50,6 +51,31 @@ async function setStatus(tabId, status) {
 async function getStatus(tabId) {
   const stored = await chrome.storage.session.get(statusKey(tabId));
   return stored[statusKey(tabId)] || { state: "idle" };
+}
+
+// The finished subtitle text lives under its own key rather than in the
+// status: the popup polls the status every 700 ms, and the status is rewritten
+// after every segment, so it should stay small. Data URLs for the download are
+// built only when a download is requested.
+function filesKey(tabId) {
+  return `files:${tabId}`;
+}
+
+async function setFiles(tabId, vtt, srt) {
+  await chrome.storage.session.set({ [filesKey(tabId)]: { vtt, srt } });
+}
+
+async function getFiles(tabId) {
+  const stored = await chrome.storage.session.get(filesKey(tabId));
+  return stored[filesKey(tabId)] || null;
+}
+
+async function clearTabState(tabId) {
+  await chrome.storage.session.remove([statusKey(tabId), filesKey(tabId)]);
+}
+
+function textToDataUrl(text, mimeType) {
+  return `data:${mimeType};charset=utf-8,${encodeURIComponent(text)}`;
 }
 
 function isDrTvEpisodeUrl(urlString) {
@@ -231,7 +257,10 @@ function convertSrtToVtt(srtText) {
   return "WEBVTT\n\n" + vttCues.join("\n\n") + (vttCues.length ? "\n" : "");
 }
 
-function convertVttToSrt(vttText) {
+// Parses a WEBVTT document into [{ start, end, textLines }], with start/end in
+// SRT's "HH:MM:SS,mmm" form and text lines stripped of non-SRT markup. Header,
+// NOTE, STYLE and REGION blocks and cues without text are skipped.
+function parseVttCueBlocks(vttText) {
   const lines = vttText
     .replace(/^\uFEFF/, "")
     .replace(/\r\n?/g, "\n")
@@ -240,13 +269,7 @@ function convertVttToSrt(vttText) {
   let block = [];
 
   const flushBlock = () => {
-    const blockLines = block
-      .map(line => line.trimEnd())
-      .filter((line, index, allLines) => {
-        const isEdgeBlank = line.trim() === "" && (index === 0 || index === allLines.length - 1);
-        return !isEdgeBlank;
-      });
-
+    const blockLines = block.map(line => line.trimEnd());
     block = [];
     if (!blockLines.length) return;
 
@@ -262,25 +285,22 @@ function convertVttToSrt(vttText) {
       .slice(timingIndex + 1)
       .map(cleanSrtTextLine)
       .filter(line => line.trim() !== "");
-
     if (!textLines.length) return;
 
-    cues.push({
-      start: timing.start,
-      end: timing.end,
-      textLines
-    });
+    cues.push({ start: timing.start, end: timing.end, textLines });
   };
 
   for (const line of lines) {
-    if (line.trim() === "") {
-      flushBlock();
-    } else {
-      block.push(line);
-    }
+    if (line.trim() === "") flushBlock();
+    else block.push(line);
   }
   flushBlock();
 
+  return cues;
+}
+
+function convertVttToSrt(vttText) {
+  const cues = parseVttCueBlocks(vttText);
   return cues
     .map((cue, index) => [
       String(index + 1),
@@ -301,49 +321,11 @@ function vttTimestampToSeconds(timestamp) {
 // the TV2 network-layer subtitle injector, which needs numeric cue timing
 // rather than the VTT/SRT text formats the download feature works with.
 function parseVttToCues(vttText) {
-  const lines = vttText.replace(/^﻿/, "").replace(/\r\n?/g, "\n").split("\n");
-  const cues = [];
-  let block = [];
-
-  const flushBlock = () => {
-    const blockLines = block
-      .map(line => line.trimEnd())
-      .filter((line, index, allLines) => {
-        const isEdgeBlank = line.trim() === "" && (index === 0 || index === allLines.length - 1);
-        return !isEdgeBlank;
-      });
-    block = [];
-    if (!blockLines.length) return;
-
-    const firstLine = blockLines[0].trim();
-    if (/^WEBVTT(?:\s|$)/i.test(firstLine)) return;
-    if (/^(NOTE|STYLE|REGION)(?:\s|$)/i.test(firstLine)) return;
-
-    const timingIndex = blockLines.findIndex(line => parseVttTimingLine(line));
-    if (timingIndex === -1) return;
-
-    const timing = parseVttTimingLine(blockLines[timingIndex]);
-    const text = blockLines
-      .slice(timingIndex + 1)
-      .map(cleanSrtTextLine)
-      .filter(line => line.trim() !== "")
-      .join("\n");
-    if (!text) return;
-
-    cues.push({
-      start: vttTimestampToSeconds(timing.start),
-      end: vttTimestampToSeconds(timing.end),
-      text
-    });
-  };
-
-  for (const line of lines) {
-    if (line.trim() === "") flushBlock();
-    else block.push(line);
-  }
-  flushBlock();
-
-  return cues;
+  return parseVttCueBlocks(vttText).map(cue => ({
+    start: vttTimestampToSeconds(cue.start),
+    end: vttTimestampToSeconds(cue.end),
+    text: cue.textLines.join("\n")
+  }));
 }
 
 async function getActiveTab() {
@@ -355,17 +337,19 @@ async function startLooking() {
   const tab = await getActiveTab();
   debug("START_LOOKING active tab", { id: tab?.id, url: tab?.url });
 
-  if (typeof tab?.id !== "number" || !tab?.url) {
+  if (typeof tab?.id !== "number") {
     warn("cannot start looking because there is no active tab");
     return { state: "error", error: "No active tab found." };
   }
 
-  if (!isSupportedPageUrl(tab.url)) {
+  // Without the "tabs" permission, tab.url is only visible for sites covered
+  // by host_permissions (DR / TV2), so a missing URL means "some other site".
+  if (!tab.url || !isSupportedPageUrl(tab.url)) {
     warn("active tab is not a supported page", tab.url);
     const status = {
       state: "error",
       error: "Open a DR TV episode (dr.dk/drtv/) or a TV2 Play episode (play.tv2.dk/afspil/).",
-      pageUrl: tab.url
+      pageUrl: tab.url || ""
     };
     await setStatus(tab.id, status);
     return status;
@@ -399,8 +383,10 @@ async function startLooking() {
     lastTriedUrl: null,
     filename: makeFileName(tab.url),
     srtFilename: makeFileName(tab.url, "srt"),
+    hasFiles: false,
     error: null
   };
+  await clearTabState(tab.id);
   await setStatus(tab.id, status);
   debug("now watching tab for subtitle segment requests", { tabId: tab.id, pageUrl: tab.url });
   return status;
@@ -446,8 +432,7 @@ async function downloadSequentialSegments({
     lastTriedUrl: null,
     filename: makeFileName(pageUrl),
     srtFilename: makeFileName(pageUrl, "srt"),
-    dataUrl: null,
-    srtDataUrl: null,
+    hasFiles: false,
     error: null
   };
   await setStatus(tabId, status);
@@ -489,10 +474,10 @@ async function downloadSequentialSegments({
 
     const finalVtt = parts.join("\n\n") + "\n";
     const finalSrt = convertVttToSrt(finalVtt);
+    await setFiles(tabId, finalVtt, finalSrt);
     status.state = "ready";
     status.finishedAt = new Date().toISOString();
-    status.dataUrl = `data:text/vtt;charset=utf-8,${encodeURIComponent(finalVtt)}`;
-    status.srtDataUrl = `data:application/x-subrip;charset=utf-8,${encodeURIComponent(finalSrt)}`;
+    status.hasFiles = true;
     await setStatus(tabId, status);
     debug("subtitle file ready", {
       tabId,
@@ -666,8 +651,7 @@ async function startTv2Extraction(tabId, pageUrl, mpdUrl) {
     lastTriedUrl: mpdUrl,
     filename: makeFileName(pageUrl),
     srtFilename: makeFileName(pageUrl, "srt"),
-    dataUrl: null,
-    srtDataUrl: null,
+    hasFiles: false,
     error: null
   };
   await setStatus(tabId, status);
@@ -688,11 +672,11 @@ async function startTv2Extraction(tabId, pageUrl, mpdUrl) {
     const finalVtt = result.vtt;
     const finalSrt = convertVttToSrt(finalVtt);
 
+    await setFiles(tabId, finalVtt, finalSrt);
     status.state = "ready";
     status.finishedAt = new Date().toISOString();
     status.segmentCount = result.cueCount || 0;
-    status.dataUrl = `data:text/vtt;charset=utf-8,${encodeURIComponent(finalVtt)}`;
-    status.srtDataUrl = `data:application/x-subrip;charset=utf-8,${encodeURIComponent(finalSrt)}`;
+    status.hasFiles = true;
     await setStatus(tabId, status);
     debug("TV2 subtitle file ready", {
       tabId,
@@ -739,18 +723,19 @@ async function triggerDownload(format = "vtt") {
   }
 
   const status = await getStatus(tab.id);
-  const dataUrl = isSrt ? status.srtDataUrl : status.dataUrl;
+  const files = status.hasFiles ? await getFiles(tab.id) : null;
+  const text = isSrt ? files?.srt : files?.vtt;
   const filename = isSrt
     ? status.srtFilename || makeFileName(status.pageUrl, "srt")
     : status.filename || makeFileName(status.pageUrl);
 
-  if (!["ready", "downloaded"].includes(status.state) || !dataUrl) {
+  if (!["ready", "downloaded"].includes(status.state) || typeof text !== "string") {
     warn("download requested before subtitle file was ready", status);
     return { ...status, error: `The ${format.toUpperCase()} subtitle file is not ready yet.` };
   }
 
   await chrome.downloads.download({
-    url: dataUrl,
+    url: textToDataUrl(text, isSrt ? "application/x-subrip" : "text/vtt"),
     filename,
     saveAs: true
   });
@@ -772,14 +757,14 @@ async function triggerDownload(format = "vtt") {
 // the pageUrl comparison in the extractors.)
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status !== "loading") return;
-  chrome.storage.session.remove(statusKey(tabId))
+  clearTabState(tabId)
     .then(() => debug("status cleared for reloading tab", tabId))
     .catch(error => warn("failed to clear status for reloading tab", error));
 });
 
 chrome.tabs.onRemoved.addListener(tabId => {
   activeDownloadsByTab.delete(tabId);
-  chrome.storage.session.remove(statusKey(tabId))
+  clearTabState(tabId)
     .catch(error => warn("failed to clear status for closed tab", error));
 });
 
@@ -909,13 +894,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         const baseName = filename.replace(/\.(vtt|srt)$/i, "");
+        await setFiles(tab.id, vttContent, srtContent);
         const status = {
           state: "ready",
           pageUrl: tab.url || "",
           filename: `${baseName}.vtt`,
           srtFilename: `${baseName}.srt`,
-          dataUrl: `data:text/vtt;charset=utf-8,${encodeURIComponent(vttContent)}`,
-          srtDataUrl: `data:application/x-subrip;charset=utf-8,${encodeURIComponent(srtContent)}`,
+          hasFiles: true,
           error: null
         };
         await setStatus(tab.id, status);

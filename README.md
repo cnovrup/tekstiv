@@ -4,7 +4,9 @@
 
 A Manifest V3 Edge/Chrome extension that extracts subtitles from two Danish streaming services and offers `.vtt` and `.srt` downloads.
 
-## Chrome v1.3.2
+## Chrome v1.4.0
+
+Renamed to **Tekstiv**. Finished subtitle files are no longer stored inside the per-tab status the popup polls, TV2 segments are fetched four at a time (with the same retry policy as DR, so a failed segment can no longer silently leave a gap), logging is controlled from a single `debug-config.js`, and the `tabs` permission is no longer requested.
 
 Reloading a page now clears that tab's previous result or error, so a failed extraction can be retried; a TV2 extraction interrupted by a service-worker restart no longer stays stuck in "running". DR subtitle detection matches any `drod*.akamaized.net` host instead of only `drod22a`, and only listens for `segment_<n>.vtt` requests. The page hooks keep `XMLHttpRequest.DONE` and the other static constants intact, and no longer wrap Web Workers (which could break module workers). DR segment fetching retries transient failures (network errors, 408/429/5xx) instead of silently producing a truncated file, and drops cues repeated across segment boundaries. On TV2, uploaded subtitles are placed using each segment's time window from the manifest, so they also appear in stretches where the original track has no captions.
 
@@ -42,6 +44,17 @@ The popup also accepts an uploaded `.vtt`/`.srt` file ("Use subtitle file").
 
   Subtitle segments the player buffered *before* the upload keep their original captions; seek (or wait for the buffer to roll over) after uploading.
 
+## Development
+
+The extension has no build step; the files in the repository root are loaded as-is. Tests use Node's built-in runner, with jsdom for DOM parsing:
+
+```sh
+npm install
+npm test
+```
+
+`tests/` covers DR segment stitching and retries, status/file storage, SRT/VTT conversion, the TV2 offscreen extractor and the TV2 subtitle injector (using synthetic fragmented-MP4 TTML segments). `extract_dash_subtitles.py` is the standalone Python script the TV2 extractor was ported from; the extension does not use it.
+
 ## Install locally
 
 1. Open `chrome://extensions` or `edge://extensions`.
@@ -60,7 +73,7 @@ If DR changes the subtitle CDN, edit `DR_SUBTITLE_HOST_RE` and `DR_SUBTITLE_REQU
 
 ## Debug logs
 
-Debug logging is enabled with `DEBUG = true` in `background.js`, `subtitle-hunter.js`, `subtitle-bridge.js`, `tv2-offscreen.js`, `tv2-subtitle-injector.js`, and `popup.js`.
+Debug logging is controlled by one switch, `TEKSTIV_DEBUG` in `debug-config.js`, which every extension context loads. Set it to `false` to silence all logs.
 
 - Page console: look for `[DR VTT hunter]`, `[DR VTT bridge]`, and (TV2 Play only) `[TV2 injector]` for the subtitle-replacement pipeline.
 - Popup console: right-click the extension popup and inspect it, then look for `[DR VTT popup]`.

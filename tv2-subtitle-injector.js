@@ -4,13 +4,13 @@
 // replacement text instead of the original captions.
 //
 // Uses findSubtitleTracks / substituteTemplate / parseTtmlTime / byteDecoder /
-// formatTtmlTime / localName from dash-ttml-utils.js (loaded first, see
+// formatTimestamp / localName from dash-ttml-utils.js (loaded first, see
 // manifest.json).
 (function tv2SubtitleInjector() {
   if (window.__tv2SubInjector) return;
   window.__tv2SubInjector = true;
 
-  const DEBUG = true;
+  const DEBUG = globalThis.TEKSTIV_DEBUG === true; // set in debug-config.js
   const debug = (...args) => { if (DEBUG) console.log("[TV2 injector]", ...args); };
   const warn = (...args) => { if (DEBUG) console.warn("[TV2 injector]", ...args); };
 
@@ -236,8 +236,8 @@
 
     for (const cue of cues) {
       const p = doc.createElementNS(container.namespaceURI, pTag);
-      p.setAttribute("begin", formatTtmlTime(cue.start));
-      p.setAttribute("end", formatTtmlTime(cue.end));
+      p.setAttribute("begin", formatTimestamp(cue.start));
+      p.setAttribute("end", formatTimestamp(cue.end));
 
       cue.text.split("\n").forEach((line, index) => {
         if (index > 0) p.appendChild(doc.createElementNS(container.namespaceURI, brTag));

@@ -2,7 +2,7 @@
   if (window.__subHunter) return;
   window.__subHunter = true;
 
-  const DEBUG = true;
+  const DEBUG = globalThis.TEKSTIV_DEBUG === true; // set in debug-config.js
 
   const debug = (...args) => {
     if (DEBUG) console.log("[DR VTT hunter]", ...args);
@@ -49,18 +49,18 @@
     });
 
     // Pretty console log
-    console.groupCollapsed(
-      `%c[SUB:${source}]%c ${hit.method} ${url}`,
-      'color:#fff;background:#cf222e;padding:2px 6px;border-radius:3px;font-weight:bold',
-      ''
-    );
-    
-    
-    if (hit.status !== undefined) console.log('Status:', hit.status);
-    if (hit.initiator) console.log('Initiator:', hit.initiator);
-    if (hit.stack) console.log('Stack:', hit.stack);
-    else console.trace();
-    console.groupEnd();
+    if (DEBUG) {
+      console.groupCollapsed(
+        `%c[SUB:${source}]%c ${hit.method} ${url}`,
+        'color:#fff;background:#cf222e;padding:2px 6px;border-radius:3px;font-weight:bold',
+        ''
+      );
+      if (hit.status !== undefined) console.log('Status:', hit.status);
+      if (hit.initiator) console.log('Initiator:', hit.initiator);
+      if (hit.stack) console.log('Stack:', hit.stack);
+      else console.trace();
+      console.groupEnd();
+    }
 
     // Notify the isolated content script (via window.postMessage) so it can
     // forward to the popup. We can't call chrome.* APIs from MAIN world.
@@ -138,6 +138,5 @@
     }
   });
 
-  console.log('%c[DR VTT hunter] armed - watching for subtitle requests', 'color:#cf222e;font-weight:bold');
-  debug("armed on page", location.href);
+  debug("armed on page - watching for subtitle requests", location.href);
 })();

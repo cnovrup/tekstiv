@@ -5,7 +5,7 @@ const downloadSrtButton = document.getElementById("download-srt");
 const uploadBtn = document.getElementById("upload-btn");
 const injectFile = document.getElementById("inject-file");
 const uploadHint = document.getElementById("upload-hint");
-const DEBUG = true;
+const DEBUG = globalThis.TEKSTIV_DEBUG === true; // set in debug-config.js
 let pollTimer = null;
 
 function debug(...args) {
@@ -158,8 +158,8 @@ function renderMeta(status) {
 
 function showDownloadButtons(status) {
   actionsEl.hidden = false;
-  downloadVttButton.hidden = !status.dataUrl;
-  downloadSrtButton.hidden = !status.srtDataUrl;
+  downloadVttButton.hidden = !status.hasFiles;
+  downloadSrtButton.hidden = !status.hasFiles;
 
   if (status.lastDownloadedFormat === "vtt") {
     downloadVttButton.textContent = "VTT again";

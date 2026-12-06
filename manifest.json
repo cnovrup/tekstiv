@@ -1,12 +1,11 @@
 {
   "manifest_version": 3,
   "name": "Tekstiv – DR TV & TV2 Play subtitles",
-  "version": "1.3.2",
+  "version": "1.4.0",
   "description": "Extracts subtitles from DR TV (stitched .vtt segments) and TV2 Play (MPEG-DASH single.mpd / TTML) and offers VTT and SRT downloads.",
   "permissions": [
     "webRequest",
     "downloads",
-    "tabs",
     "storage",
     "offscreen"
   ],
@@ -27,6 +26,7 @@
         "*://play.tv2.dk/*"
       ],
       "js": [
+        "debug-config.js",
         "subtitle-bridge.js"
       ],
       "run_at": "document_start",
@@ -39,6 +39,7 @@
         "*://play.tv2.dk/*"
       ],
       "js": [
+        "debug-config.js",
         "subtitle-hunter.js"
       ],
       "run_at": "document_start",
@@ -50,6 +51,7 @@
         "*://play.tv2.dk/*"
       ],
       "js": [
+        "debug-config.js",
         "dash-ttml-utils.js",
         "tv2-subtitle-injector.js"
       ],
