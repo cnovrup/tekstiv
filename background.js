@@ -121,6 +121,61 @@ function makeFileName(pageUrl, extension = "vtt") {
   }
 }
 
+const SEGMENT_FETCH_ATTEMPTS = 3;
+const SEGMENT_RETRY_DELAYS_MS = [500, 1500];
+
+// Client errors other than timeouts/rate limiting mean "no such segment",
+// i.e. we've walked past the last one. Anything else is worth retrying.
+function isEndOfSegmentsStatus(status) {
+  return status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+
+// Fetches one segment, retrying transient failures (network errors, 408, 429,
+// 5xx). Resolves to { text } on 200, { end: status } past the last segment,
+// and throws when the segment stays unavailable after all attempts.
+async function fetchSegmentWithRetry(segmentUrl) {
+  let lastProblem = "";
+
+  for (let attempt = 1; attempt <= SEGMENT_FETCH_ATTEMPTS; attempt += 1) {
+    try {
+      const response = await fetch(segmentUrl, { cache: "no-store" });
+      if (response.status === 200) return { text: await response.text() };
+      if (isEndOfSegmentsStatus(response.status)) return { end: response.status };
+      lastProblem = `HTTP ${response.status}`;
+    } catch (error) {
+      lastProblem = error?.message || String(error);
+    }
+
+    if (attempt < SEGMENT_FETCH_ATTEMPTS) {
+      const delay = SEGMENT_RETRY_DELAYS_MS[attempt - 1] ?? SEGMENT_RETRY_DELAYS_MS.at(-1);
+      warn("segment fetch failed, retrying", { segmentUrl, attempt, lastProblem, delay });
+      await new Promise(resolve => setTimeout(resolve, delay));
+    }
+  }
+
+  throw new Error(`Subtitle segment could not be fetched after ${SEGMENT_FETCH_ATTEMPTS} attempts (${lastProblem}).`);
+}
+
+// HLS WebVTT segments repeat cues that straddle a segment boundary. Drops cue
+// blocks whose start/end/text were already seen in an earlier segment; header
+// and NOTE/STYLE blocks (no timing line) pass through.
+function dropRepeatedCues(segmentText, seenCueKeys) {
+  return segmentText
+    .split(/\n{2,}/)
+    .filter(block => {
+      const lines = block.split("\n");
+      const timingIndex = lines.findIndex(line => parseVttTimingLine(line));
+      if (timingIndex === -1) return block.trim() !== "";
+
+      const timing = parseVttTimingLine(lines[timingIndex]);
+      const key = [timing.start, timing.end, ...lines.slice(timingIndex + 1).map(line => line.trim())].join("\n");
+      if (seenCueKeys.has(key)) return false;
+      seenCueKeys.add(key);
+      return true;
+    })
+    .join("\n\n");
+}
+
 function normalizeVttSegment(text, isFirstSegment) {
   const normalized = text.replace(/\r\n/g, "\n").trim();
   if (isFirstSegment) return normalized;
@@ -399,6 +454,8 @@ async function downloadSequentialSegments({
 
   try {
     const parts = [];
+    const seenCueKeys = new Set();
+    let segmentsFetched = 0;
 
     for (let n = FIRST_SEGMENT_NUMBER; ; n += 1) {
       const segmentUrl = makeSegmentUrl(segmentPrefix, n, segmentSuffix);
@@ -406,28 +463,29 @@ async function downloadSequentialSegments({
       await setStatus(tabId, status);
       debug("fetching segment", { tabId, segmentNumber: n, segmentUrl });
 
-      const response = await fetch(segmentUrl, { cache: "no-store" });
-      debug("segment response", { tabId, segmentNumber: n, status: response.status });
-      if (response.status !== 200) {
-        status.stopStatus = response.status;
+      const result = await fetchSegmentWithRetry(segmentUrl);
+      if (result.end !== undefined) {
+        status.stopStatus = result.end;
         status.stoppedAtUrl = segmentUrl;
         await setStatus(tabId, status);
-        debug("stopping segment fetch on first non-200 response", {
+        debug("stopping segment fetch: past the last segment", {
           tabId,
           segmentNumber: n,
-          status: response.status,
+          status: result.end,
           segmentUrl
         });
         break;
       }
 
-      const text = await response.text();
-      parts.push(normalizeVttSegment(text, parts.length === 0));
-      status.segmentCount = parts.length;
+      const isFirstSegment = segmentsFetched === 0;
+      segmentsFetched += 1;
+      const segmentText = dropRepeatedCues(normalizeVttSegment(result.text, isFirstSegment), seenCueKeys);
+      if (segmentText) parts.push(segmentText);
+      status.segmentCount = segmentsFetched;
       await setStatus(tabId, status);
     }
 
-    if (parts.length === 0) throw new Error("No subtitle segments returned HTTP 200.");
+    if (segmentsFetched === 0) throw new Error("No subtitle segments returned HTTP 200.");
 
     const finalVtt = parts.join("\n\n") + "\n";
     const finalSrt = convertVttToSrt(finalVtt);

@@ -4,7 +4,7 @@ A Manifest V3 Edge/Chrome extension that extracts subtitles from two Danish stre
 
 ## Chrome v1.3.2
 
-Reloading a page now clears that tab's previous result or error, so a failed extraction can be retried; a TV2 extraction interrupted by a service-worker restart no longer stays stuck in "running". DR subtitle detection matches any `drod*.akamaized.net` host instead of only `drod22a`, and only listens for `segment_<n>.vtt` requests. The page hooks keep `XMLHttpRequest.DONE` and the other static constants intact, and no longer wrap Web Workers (which could break module workers).
+Reloading a page now clears that tab's previous result or error, so a failed extraction can be retried; a TV2 extraction interrupted by a service-worker restart no longer stays stuck in "running". DR subtitle detection matches any `drod*.akamaized.net` host instead of only `drod22a`, and only listens for `segment_<n>.vtt` requests. The page hooks keep `XMLHttpRequest.DONE` and the other static constants intact, and no longer wrap Web Workers (which could break module workers). DR segment fetching retries transient failures (network errors, 408/429/5xx) instead of silently producing a truncated file, and drops cues repeated across segment boundaries. On TV2, uploaded subtitles are placed using each segment's time window from the manifest, so they also appear in stretches where the original track has no captions.
 
 ## DR TV (`dr.dk/drtv/`, `dr.dk/tv/`)
 
@@ -12,8 +12,8 @@ Reloading a page now clears that tab's previous result or error, so a failed ext
 2. Detects Akamai subtitle segment URLs (`drod*.akamaized.net`) matching `segment_<number>.vtt`.
 3. Replaces `/subtitles/Foreign-` with `/subtitles/Foreign_HardOfHearing-` before generating subtitle downloads.
 4. Extracts the base subtitle URL from the adjusted candidate.
-5. Always fetches from `segment_0.vtt`, then `segment_1.vtt`, `segment_2.vtt`, and so on until the first non-200 response.
-6. Combines successful segments into one `.vtt` file, then converts it to `.srt`.
+5. Always fetches from `segment_0.vtt`, then `segment_1.vtt`, `segment_2.vtt`, and so on until a 4xx response marks the end. Network errors, 408/429 and 5xx responses are retried up to three times; if a segment still fails, extraction stops with an error rather than producing a truncated file.
+6. Combines successful segments into one `.vtt` file (dropping cues repeated across segment boundaries), then converts it to `.srt`.
 
 ## TV2 Play (`play.tv2.dk/afspil/`)
 
@@ -32,11 +32,13 @@ The popup also accepts an uploaded `.vtt`/`.srt` file ("Use subtitle file").
 - On **DR TV**, the uploaded file is added as a native `<track>` on the page's `<video>` element (see `subtitle-bridge.js`'s `INJECT_TRACK` handler) and set to `showing`.
 - On **TV2 Play**, uploading instead replaces the subtitles at the network layer (`tv2-subtitle-injector.js`, a MAIN-world content script), so the player's *own* TTML renderer displays the uploaded text instead of the original captions rather than layering a second track on top:
   1. It watches for the `single.mpd` manifest response and parses it (via the shared helpers in `dash-ttml-utils.js`) to know the exact URLs of every STPP/TTML subtitle segment the player will fetch.
-  2. When the player fetches one of those segment URLs (via `fetch` or `XMLHttpRequest`), the real response is still fetched first — its fragmented-MP4 `mdat` box is located, and the embedded TTML's own `begin`/`end` timestamps establish the time window that segment covers.
-  3. Uploaded cues overlapping that window are rebuilt into a new TTML document (same root/namespace as the original, only the `<p>` cues differ), re-encoded into the `mdat` box, and the `moof > traf > trun` sample-size field is patched to match the new byte length.
+  2. When the player fetches one of those segment URLs (via `fetch` or `XMLHttpRequest`), the real response is still fetched first and its fragmented-MP4 `mdat` box is located. The segment's time window comes from the manifest (`$Time$`, duration and timescale), so it covers the whole segment even when the original captions are sparse or absent. That window is cross-checked against the embedded TTML's own `begin`/`end` timestamps whenever the segment has any; if they ever disagree, the injector falls back to windows derived from the original cues (and then cannot fill segments that have none).
+  3. Uploaded cues overlapping that window are rebuilt into a new TTML document (same root/namespace as the original, only the `<p>` cues differ; a missing `<body>`/`<div>` is created), re-encoded into the `mdat` box, and the `moof > traf > trun` sample-size field is patched to match the new byte length.
   4. The rebuilt segment is returned to the player in place of the original, so the swap is invisible to it.
 
   This only works when a fragment holds exactly one sample and explicitly encodes a per-sample size in its `trun` box (the common case for DASH text tracks with variable-length cues); anything else (multi-sample fragments, `sidx`-indexed segments, fixed-size samples) is detected and left untouched so playback never breaks — it just means the original captions stay on screen for that fragment. Because this manipulates the exact binary segment format TV2 happens to serve, it is inherently fragile to upstream changes and is best verified live in the browser console (`[TV2 injector]` logs) after any TV2 Play player update.
+
+  Subtitle segments the player buffered *before* the upload keep their original captions; seek (or wait for the buffer to roll over) after uploading.
 
 ## Install locally
 
