@@ -4,9 +4,11 @@ const FIRST_SEGMENT_NUMBER = 0;
 const SUBTITLE_TRACK_FROM = "/subtitles/Foreign-";
 const SUBTITLE_TRACK_TO = "/subtitles/Foreign_HardOfHearing-";
 
-// The extension detects requests that start with this and end in
-// segment_<number>.vtt, then probes sequentially.
-const SUBTITLE_URL_PREFIX = "https://drod";//22a.akamaized.net/";
+// DR serves subtitle segments from Akamai hosts like drod22a.akamaized.net. The
+// extension detects segment_<number>.vtt requests on a matching host, then
+// probes sequentially. Keep DR_SUBTITLE_REQUEST_FILTER in sync with this.
+const DR_SUBTITLE_HOST_RE = /^drod[a-z0-9-]*\.akamaized\.net$/i;
+const DR_SUBTITLE_REQUEST_FILTER = "https://*.akamaized.net/*segment_*.vtt*";
 
 // TV2 Play serves subtitles inside an MPEG-DASH manifest instead of ready-made
 // .vtt segments. We detect the manifest request and hand the URL to an offscreen
@@ -73,8 +75,17 @@ function isSupportedPageUrl(urlString) {
   return isDrTvEpisodeUrl(urlString) || isTv2EpisodeUrl(urlString);
 }
 
+function isDrSubtitleHost(urlString) {
+  try {
+    const url = new URL(urlString);
+    return url.protocol === "https:" && DR_SUBTITLE_HOST_RE.test(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
 function getSegmentInfo(urlString) {
-  if (!urlString.startsWith(SUBTITLE_URL_PREFIX)) return null;
+  if (!isDrSubtitleHost(urlString)) return null;
 
   const match = urlString.match(/^(.*\/segment_)(\d+)\.vtt([?#].*)?$/i);
   if (!match) return null;
@@ -306,7 +317,12 @@ async function startLooking() {
   }
 
   const existing = await getStatus(tab.id);
-  if ((["looking", "found", "running", "ready", "downloaded"].includes(existing.state) || (existing.state === "error" && existing.candidateUrl)) && existing.pageUrl === tab.url) {
+  // "found"/"running" without an in-memory lock means the service worker was
+  // restarted mid-extraction; that status is stale, so start over.
+  const isStaleInProgress = ["found", "running"].includes(existing.state) && !activeDownloadsByTab.get(tab.id);
+  const isReusable = ["looking", "found", "running", "ready", "downloaded"].includes(existing.state) ||
+    (existing.state === "error" && existing.candidateUrl);
+  if (isReusable && !isStaleInProgress && existing.pageUrl === tab.url) {
     debug("reusing existing status", existing);
     return existing;
   }
@@ -559,7 +575,10 @@ async function startTv2Extraction(tabId, pageUrl, mpdUrl) {
     currentStatus = { state: "idle" };
   }
 
-  if (!["idle", "looking", "found"].includes(currentStatus.state)) {
+  // "running" is only accepted when no extraction actually holds the lock, i.e.
+  // the service worker was restarted mid-run and left a stale status behind.
+  const isStaleRunning = currentStatus.state === "running" && !activeDownloadsByTab.get(tabId);
+  if (!["idle", "looking", "found"].includes(currentStatus.state) && !isStaleRunning) {
     debug("ignoring TV2 manifest because tab is not available for capture", {
       tabId,
       state: currentStatus.state
@@ -690,15 +709,32 @@ async function triggerDownload(format = "vtt") {
 }
 
 
+// A reload starts the tab over: forget the previous result/error so the new
+// page load can capture subtitles again. (URL changes are already handled by
+// the pageUrl comparison in the extractors.)
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status !== "loading") return;
+  chrome.storage.session.remove(statusKey(tabId))
+    .then(() => debug("status cleared for reloading tab", tabId))
+    .catch(error => warn("failed to clear status for reloading tab", error));
+});
+
+chrome.tabs.onRemoved.addListener(tabId => {
+  activeDownloadsByTab.delete(tabId);
+  chrome.storage.session.remove(statusKey(tabId))
+    .catch(error => warn("failed to clear status for closed tab", error));
+});
+
 chrome.webRequest.onBeforeRequest.addListener(
   details => {
     void (async () => {
+      if (details.tabId < 0) return;
+      if (!isDrSubtitleHost(details.url)) return;
+
       debug("webRequest observed", {
         tabId: details.tabId,
         url: details.url
       });
-
-      if (details.tabId < 0) return;
 
       const tab = await chrome.tabs.get(details.tabId).catch(() => null);
       if (!tab?.url || !isDrTvEpisodeUrl(tab.url)) {
@@ -712,7 +748,7 @@ chrome.webRequest.onBeforeRequest.addListener(
       await startDownloadFromSubtitleUrl(details.tabId, tab.url, details.url, "webRequest");
     })().catch(error => warn("webRequest handler failed", error));
   },
-  { urls: ["https://drod22a.akamaized.net/*"] }
+  { urls: [DR_SUBTITLE_REQUEST_FILTER] }
 );
 
 // TV2 Play: watch for the DASH manifest (single.mpd) request on afspil pages.
@@ -853,7 +889,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 debug("service worker loaded", {
-  subtitleUrlPrefix: SUBTITLE_URL_PREFIX,
+  drSubtitleHost: String(DR_SUBTITLE_HOST_RE),
+  drSubtitleRequestFilter: DR_SUBTITLE_REQUEST_FILTER,
   drPagePathPrefixes: DR_PAGE_PATH_PREFIXES,
   tv2PagePathPrefix: TV2_PAGE_PATH_PREFIX
 });

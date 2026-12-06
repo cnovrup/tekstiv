@@ -350,6 +350,9 @@
       return xhr;
     }
     PatchedXHR.prototype = OrigXHR.prototype;
+    // Inherit static members (XMLHttpRequest.DONE etc.) so page code comparing
+    // readyState against them keeps working.
+    Object.setPrototypeOf(PatchedXHR, OrigXHR);
     window.XMLHttpRequest = PatchedXHR;
     debug("XHR hook installed");
   }

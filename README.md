@@ -2,14 +2,14 @@
 
 A Manifest V3 Edge/Chrome extension that extracts subtitles from two Danish streaming services and offers `.vtt` and `.srt` downloads.
 
-## Chrome v1.3.1
+## Chrome v1.3.2
 
-Fixes the duplicate TTML timestamp helper declaration that prevented the offscreen extractor from starting. The popup retains extraction errors and displays segment progress. TV2 detection ignores thumbnail VTTs and subtitle icons.
+Reloading a page now clears that tab's previous result or error, so a failed extraction can be retried; a TV2 extraction interrupted by a service-worker restart no longer stays stuck in "running". DR subtitle detection matches any `drod*.akamaized.net` host instead of only `drod22a`, and only listens for `segment_<n>.vtt` requests. The page hooks keep `XMLHttpRequest.DONE` and the other static constants intact, and no longer wrap Web Workers (which could break module workers).
 
 ## DR TV (`dr.dk/drtv/`, `dr.dk/tv/`)
 
 1. Watches network requests from DR TV pages whose URL path starts with `/drtv/` or `/tv/`.
-2. Detects Akamai subtitle segment URLs matching `segment_<number>.vtt`.
+2. Detects Akamai subtitle segment URLs (`drod*.akamaized.net`) matching `segment_<number>.vtt`.
 3. Replaces `/subtitles/Foreign-` with `/subtitles/Foreign_HardOfHearing-` before generating subtitle downloads.
 4. Extracts the base subtitle URL from the adjusted candidate.
 5. Always fetches from `segment_0.vtt`, then `segment_1.vtt`, `segment_2.vtt`, and so on until the first non-200 response.
@@ -43,16 +43,16 @@ The popup also accepts an uploaded `.vtt`/`.srt` file ("Use subtitle file").
 1. Open `chrome://extensions` or `edge://extensions`.
 2. Enable **Developer mode**.
 3. Click **Load unpacked**.
-4. Select this `dr-vtt-downloader` folder.
+4. Select this repository's folder.
 5. Open a DR TV episode (`dr.dk/drtv/…`) or a TV2 Play episode (`play.tv2.dk/afspil/…`).
 6. Click the extension icon.
 7. Start or seek playback and wait for the subtitle/manifest request to appear.
 
-The popup updates when subtitles are found. Once the combined subtitles are ready, it shows the output names plus **Download VTT** and **Download SRT** buttons.
+The popup updates when subtitles are found. If extraction fails, reload the page to try again. Once the combined subtitles are ready, it shows the output names plus **Download VTT** and **Download SRT** buttons.
 
 ## Change the matched subtitle URL
 
-Edit `SUBTITLE_URL_PREFIX` in `background.js` and the matching `host_permissions` entry in `manifest.json` if DR changes the subtitle CDN. For TV2, the manifest is matched by `TV2_MPD_RE` (`single.mpd`); the CDN is covered by the `*://*.akamaized.net/*` host permission.
+If DR changes the subtitle CDN, edit `DR_SUBTITLE_HOST_RE` and `DR_SUBTITLE_REQUEST_FILTER` in `background.js`, plus the matching `host_permissions` entry in `manifest.json`. For TV2, the manifest is matched by `TV2_MPD_RE` (`single.mpd`); the CDN is covered by the `*://*.akamaized.net/*` host permission.
 
 ## Debug logs
 
@@ -62,4 +62,3 @@ Debug logging is enabled with `DEBUG = true` in `background.js`, `subtitle-hunte
 - Popup console: right-click the extension popup and inspect it, then look for `[DR VTT popup]`.
 - Background console: open `edge://extensions`, find the extension, click the service worker inspect link, then look for `[DR VTT background]`.
 - Offscreen (TV2) console: from the same service-worker inspect view or the extension's details, inspect the offscreen document and look for `[TV2 offscreen]`.
-# dr-dl

@@ -99,10 +99,13 @@ function render(status) {
   }
 
   if (status.state === "error") {
+    // Errors after a capture attempt stick until the page reloads (which
+    // clears the tab's status), so tell the user how to retry.
+    const retryHint = status.candidateUrl ? " Reload the page to try again." : "";
     statusEl.innerHTML = renderPanel({
       tone: "error",
       title: "Could not make subtitle file",
-      subtitle: status.error || "Something went wrong.",
+      subtitle: (status.error || "Something went wrong.") + retryHint,
       status
     });
     return;
