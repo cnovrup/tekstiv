@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>TV2 DASH subtitle extractor</title>
+</head>
+<body>
+  <!--
+    Offscreen document. The service worker has no DOMParser, so all MPEG-DASH
+    manifest / TTML XML parsing for TV2 Play happens here. This document also
+    performs the segment fetches (extension host permissions bypass CORS).
+  -->
+  <script src="dash-ttml-utils.js"></script>
+  <script src="tv2-offscreen.js"></script>
+</body>
+</html>

@@ -1,0 +1,859 @@
+const DR_PAGE_PATH_PREFIXES = ["/drtv/", "/tv/"];
+const DEBUG = true;
+const FIRST_SEGMENT_NUMBER = 0;
+const SUBTITLE_TRACK_FROM = "/subtitles/Foreign-";
+const SUBTITLE_TRACK_TO = "/subtitles/Foreign_HardOfHearing-";
+
+// The extension detects requests that start with this and end in
+// segment_<number>.vtt, then probes sequentially.
+const SUBTITLE_URL_PREFIX = "https://drod";//22a.akamaized.net/";
+
+// TV2 Play serves subtitles inside an MPEG-DASH manifest instead of ready-made
+// .vtt segments. We detect the manifest request and hand the URL to an offscreen
+// document that parses the DASH/TTML XML (see tv2-offscreen.js).
+const TV2_PAGE_PATH_PREFIX = "/afspil/";
+const TV2_MPD_RE = /single\.mpd(?:[?#]|$)/i;
+const OFFSCREEN_URL = "tv2-offscreen.html";
+
+const activeDownloadsByTab = new Map();
+let creatingOffscreen = null;
+
+function debug(...args) {
+  if (DEBUG) console.log("[DR VTT background]", ...args);
+}
+
+function warn(...args) {
+  if (DEBUG) console.warn("[DR VTT background]", ...args);
+}
+
+function statusKey(tabId) {
+  return `status:${tabId}`;
+}
+
+async function setStatus(tabId, status) {
+  await chrome.storage.session.set({ [statusKey(tabId)]: status });
+  debug("status updated", {
+    tabId,
+    state: status.state,
+    candidateUrl: status.candidateUrl,
+    generationCandidateUrl: status.generationCandidateUrl,
+    baseUrl: status.baseUrl,
+    startSegmentNumber: status.startSegmentNumber,
+    segmentCount: status.segmentCount,
+    lastTriedUrl: status.lastTriedUrl,
+    error: status.error
+  });
+}
+
+async function getStatus(tabId) {
+  const stored = await chrome.storage.session.get(statusKey(tabId));
+  return stored[statusKey(tabId)] || { state: "idle" };
+}
+
+function isDrTvEpisodeUrl(urlString) {
+  try {
+    const url = new URL(urlString);
+    return (url.hostname === "dr.dk" || url.hostname === "www.dr.dk") &&
+      DR_PAGE_PATH_PREFIXES.some(prefix => url.pathname.startsWith(prefix));
+  } catch {
+    return false;
+  }
+}
+
+function isTv2EpisodeUrl(urlString) {
+  try {
+    const url = new URL(urlString);
+    return url.hostname === "play.tv2.dk" && url.pathname.startsWith(TV2_PAGE_PATH_PREFIX);
+  } catch {
+    return false;
+  }
+}
+
+function isSupportedPageUrl(urlString) {
+  return isDrTvEpisodeUrl(urlString) || isTv2EpisodeUrl(urlString);
+}
+
+function getSegmentInfo(urlString) {
+  if (!urlString.startsWith(SUBTITLE_URL_PREFIX)) return null;
+
+  const match = urlString.match(/^(.*\/segment_)(\d+)\.vtt([?#].*)?$/i);
+  if (!match) return null;
+
+  return {
+    baseUrl: match[1],
+    segmentPrefix: match[1],
+    firstSeenSegmentNumber: Number.parseInt(match[2], 10),
+    segmentSuffix: match[3] || ""
+  };
+}
+
+function makeSegmentUrl(baseUrl, segmentNumber, segmentSuffix = "") {
+  return `${baseUrl}${segmentNumber}.vtt${segmentSuffix}`;
+}
+
+function normalizeSubtitleTrackUrl(urlString) {
+  return String(urlString).replace(SUBTITLE_TRACK_FROM, SUBTITLE_TRACK_TO);
+}
+
+function makeFileName(pageUrl, extension = "vtt") {
+  try {
+    const url = new URL(pageUrl);
+    const slug = url.pathname
+      .split("/")
+      .filter(Boolean)
+      .pop()
+      ?.replace(/[^a-z0-9_-]+/gi, "-")
+      .replace(/^-+|-+$/g, "") || "drtv-subtitles";
+    return `${slug}.${extension}`;
+  } catch {
+    return `drtv-subtitles.${extension}`;
+  }
+}
+
+function normalizeVttSegment(text, isFirstSegment) {
+  const normalized = text.replace(/\r\n/g, "\n").trim();
+  if (isFirstSegment) return normalized;
+  let body = normalized.replace(/^WEBVTT(?:\n|\s)*?/i, "").trim();
+  body = body.replace(/^X-TIMESTAMP.*\r?\n/mg, "").trim();
+  return body;
+}
+
+function parseVttTimingLine(line) {
+  const match = line.match(/^\s*((?:\d{1,2}:)?\d{2}:\d{2}\.\d{3})\s+-->\s+((?:\d{1,2}:)?\d{2}:\d{2}\.\d{3})(?:\s+.*)?$/);
+  if (!match) return null;
+
+  return {
+    start: normalizeSrtTimestamp(match[1]),
+    end: normalizeSrtTimestamp(match[2])
+  };
+}
+
+function normalizeSrtTimestamp(timestamp) {
+  const parts = timestamp.split(":");
+  if (parts.length === 2) parts.unshift("00");
+
+  const [hours, minutes, seconds] = parts;
+  return [
+    hours.padStart(2, "0"),
+    minutes.padStart(2, "0"),
+    seconds.replace(".", ",")
+  ].join(":");
+}
+
+function cleanSrtTextLine(line) {
+  return line
+    .replace(/<\d{2}:\d{2}(?::\d{2})?\.\d{3}>/g, "")
+    .replace(/<([^>]+)>/g, (match, tag) => {
+      const tagName = tag.replace(/^\//, "").split(/[\s.]/)[0].toLowerCase();
+      return ["i", "b", "u"].includes(tagName) ? match : "";
+    })
+    .replace(/&nbsp;/g, " ")
+    .trimEnd();
+}
+
+function convertSrtToVtt(srtText) {
+  const normalized = srtText.replace(/^﻿/, "").replace(/\r\n?/g, "\n").trim();
+  const vttCues = normalized.split(/\n{2,}/).filter(b => b.trim()).map(block => {
+    const lines = block.trim().split("\n");
+    let i = /^\d+\s*$/.test(lines[0]) ? 1 : 0;
+    if (i >= lines.length) return null;
+    const timingLine = lines[i].replace(/(\d{2}),(\d{3})/g, "$1.$2");
+    const textLines = lines.slice(i + 1);
+    if (!textLines.some(l => l.trim())) return null;
+    return [timingLine, ...textLines].join("\n");
+  }).filter(Boolean);
+  return "WEBVTT\n\n" + vttCues.join("\n\n") + (vttCues.length ? "\n" : "");
+}
+
+function convertVttToSrt(vttText) {
+  const lines = vttText
+    .replace(/^\uFEFF/, "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n");
+  const cues = [];
+  let block = [];
+
+  const flushBlock = () => {
+    const blockLines = block
+      .map(line => line.trimEnd())
+      .filter((line, index, allLines) => {
+        const isEdgeBlank = line.trim() === "" && (index === 0 || index === allLines.length - 1);
+        return !isEdgeBlank;
+      });
+
+    block = [];
+    if (!blockLines.length) return;
+
+    const firstLine = blockLines[0].trim();
+    if (/^WEBVTT(?:\s|$)/i.test(firstLine)) return;
+    if (/^(NOTE|STYLE|REGION)(?:\s|$)/i.test(firstLine)) return;
+
+    const timingIndex = blockLines.findIndex(line => parseVttTimingLine(line));
+    if (timingIndex === -1) return;
+
+    const timing = parseVttTimingLine(blockLines[timingIndex]);
+    const textLines = blockLines
+      .slice(timingIndex + 1)
+      .map(cleanSrtTextLine)
+      .filter(line => line.trim() !== "");
+
+    if (!textLines.length) return;
+
+    cues.push({
+      start: timing.start,
+      end: timing.end,
+      textLines
+    });
+  };
+
+  for (const line of lines) {
+    if (line.trim() === "") {
+      flushBlock();
+    } else {
+      block.push(line);
+    }
+  }
+  flushBlock();
+
+  return cues
+    .map((cue, index) => [
+      String(index + 1),
+      `${cue.start} --> ${cue.end}`,
+      ...cue.textLines
+    ].join("\n"))
+    .join("\n\n") + (cues.length ? "\n" : "");
+}
+
+// Accepts the "HH:MM:SS,mmm" format that parseVttTimingLine/normalizeSrtTimestamp
+// produce and converts it to seconds.
+function vttTimestampToSeconds(timestamp) {
+  const [hours, minutes, seconds] = timestamp.replace(",", ".").split(":").map(Number);
+  return hours * 3600 + minutes * 60 + seconds;
+}
+
+// Parses a WEBVTT document into [{ start, end, text }] (seconds), for use by
+// the TV2 network-layer subtitle injector, which needs numeric cue timing
+// rather than the VTT/SRT text formats the download feature works with.
+function parseVttToCues(vttText) {
+  const lines = vttText.replace(/^﻿/, "").replace(/\r\n?/g, "\n").split("\n");
+  const cues = [];
+  let block = [];
+
+  const flushBlock = () => {
+    const blockLines = block
+      .map(line => line.trimEnd())
+      .filter((line, index, allLines) => {
+        const isEdgeBlank = line.trim() === "" && (index === 0 || index === allLines.length - 1);
+        return !isEdgeBlank;
+      });
+    block = [];
+    if (!blockLines.length) return;
+
+    const firstLine = blockLines[0].trim();
+    if (/^WEBVTT(?:\s|$)/i.test(firstLine)) return;
+    if (/^(NOTE|STYLE|REGION)(?:\s|$)/i.test(firstLine)) return;
+
+    const timingIndex = blockLines.findIndex(line => parseVttTimingLine(line));
+    if (timingIndex === -1) return;
+
+    const timing = parseVttTimingLine(blockLines[timingIndex]);
+    const text = blockLines
+      .slice(timingIndex + 1)
+      .map(cleanSrtTextLine)
+      .filter(line => line.trim() !== "")
+      .join("\n");
+    if (!text) return;
+
+    cues.push({
+      start: vttTimestampToSeconds(timing.start),
+      end: vttTimestampToSeconds(timing.end),
+      text
+    });
+  };
+
+  for (const line of lines) {
+    if (line.trim() === "") flushBlock();
+    else block.push(line);
+  }
+  flushBlock();
+
+  return cues;
+}
+
+async function getActiveTab() {
+  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+  return tabs[0] || null;
+}
+
+async function startLooking() {
+  const tab = await getActiveTab();
+  debug("START_LOOKING active tab", { id: tab?.id, url: tab?.url });
+
+  if (typeof tab?.id !== "number" || !tab?.url) {
+    warn("cannot start looking because there is no active tab");
+    return { state: "error", error: "No active tab found." };
+  }
+
+  if (!isSupportedPageUrl(tab.url)) {
+    warn("active tab is not a supported page", tab.url);
+    const status = {
+      state: "error",
+      error: "Open a DR TV episode (dr.dk/drtv/) or a TV2 Play episode (play.tv2.dk/afspil/).",
+      pageUrl: tab.url
+    };
+    await setStatus(tab.id, status);
+    return status;
+  }
+
+  const existing = await getStatus(tab.id);
+  if ((["looking", "found", "running", "ready", "downloaded"].includes(existing.state) || (existing.state === "error" && existing.candidateUrl)) && existing.pageUrl === tab.url) {
+    debug("reusing existing status", existing);
+    return existing;
+  }
+
+  const status = {
+    state: "looking",
+    startedAt: new Date().toISOString(),
+    pageUrl: tab.url,
+    candidateUrl: null,
+    generationCandidateUrl: null,
+    candidateSource: null,
+    candidateAt: null,
+    baseUrl: null,
+    startSegmentNumber: FIRST_SEGMENT_NUMBER,
+    segmentPrefix: null,
+    segmentSuffix: "",
+    firstSeenSegmentNumber: null,
+    segmentCount: 0,
+    lastTriedUrl: null,
+    filename: makeFileName(tab.url),
+    srtFilename: makeFileName(tab.url, "srt"),
+    error: null
+  };
+  await setStatus(tab.id, status);
+  debug("now watching tab for subtitle segment requests", { tabId: tab.id, pageUrl: tab.url });
+  return status;
+}
+
+async function downloadSequentialSegments({
+  tabId,
+  pageUrl,
+  segmentPrefix,
+  segmentSuffix = "",
+  candidateUrl,
+  generationCandidateUrl,
+  candidateSource,
+  firstSeenSegmentNumber
+}) {
+  if (activeDownloadsByTab.get(tabId)) {
+    debug("download already running for tab", tabId);
+    return;
+  }
+
+  debug("starting sequential subtitle download", {
+    tabId,
+    pageUrl,
+    baseUrl: segmentPrefix,
+    segmentSuffix
+  });
+  activeDownloadsByTab.set(tabId, true);
+
+  const status = {
+    state: "running",
+    startedAt: new Date().toISOString(),
+    pageUrl,
+    candidateUrl,
+    generationCandidateUrl,
+    candidateSource,
+    candidateAt: new Date().toISOString(),
+    baseUrl: segmentPrefix,
+    startSegmentNumber: FIRST_SEGMENT_NUMBER,
+    segmentPrefix,
+    segmentSuffix,
+    firstSeenSegmentNumber,
+    segmentCount: 0,
+    lastTriedUrl: null,
+    filename: makeFileName(pageUrl),
+    srtFilename: makeFileName(pageUrl, "srt"),
+    dataUrl: null,
+    srtDataUrl: null,
+    error: null
+  };
+  await setStatus(tabId, status);
+
+  try {
+    const parts = [];
+
+    for (let n = FIRST_SEGMENT_NUMBER; ; n += 1) {
+      const segmentUrl = makeSegmentUrl(segmentPrefix, n, segmentSuffix);
+      status.lastTriedUrl = segmentUrl;
+      await setStatus(tabId, status);
+      debug("fetching segment", { tabId, segmentNumber: n, segmentUrl });
+
+      const response = await fetch(segmentUrl, { cache: "no-store" });
+      debug("segment response", { tabId, segmentNumber: n, status: response.status });
+      if (response.status !== 200) {
+        status.stopStatus = response.status;
+        status.stoppedAtUrl = segmentUrl;
+        await setStatus(tabId, status);
+        debug("stopping segment fetch on first non-200 response", {
+          tabId,
+          segmentNumber: n,
+          status: response.status,
+          segmentUrl
+        });
+        break;
+      }
+
+      const text = await response.text();
+      parts.push(normalizeVttSegment(text, parts.length === 0));
+      status.segmentCount = parts.length;
+      await setStatus(tabId, status);
+    }
+
+    if (parts.length === 0) throw new Error("No subtitle segments returned HTTP 200.");
+
+    const finalVtt = parts.join("\n\n") + "\n";
+    const finalSrt = convertVttToSrt(finalVtt);
+    status.state = "ready";
+    status.finishedAt = new Date().toISOString();
+    status.dataUrl = `data:text/vtt;charset=utf-8,${encodeURIComponent(finalVtt)}`;
+    status.srtDataUrl = `data:application/x-subrip;charset=utf-8,${encodeURIComponent(finalSrt)}`;
+    await setStatus(tabId, status);
+    debug("subtitle file ready", {
+      tabId,
+      segmentCount: status.segmentCount,
+      filename: status.filename,
+      srtFilename: status.srtFilename
+    });
+  } catch (error) {
+    status.state = "error";
+    status.error = error?.message || String(error);
+    await setStatus(tabId, status);
+    warn("subtitle download failed", error);
+  } finally {
+    activeDownloadsByTab.delete(tabId);
+    debug("download lock cleared", tabId);
+  }
+}
+
+async function startDownloadFromSubtitleUrl(tabId, pageUrl, subtitleUrl, candidateSource = "unknown") {
+  let currentStatus = await getStatus(tabId);
+  if (currentStatus.pageUrl && currentStatus.pageUrl !== pageUrl) {
+    debug("resetting stale tab status for new page URL", {
+      tabId,
+      previousPageUrl: currentStatus.pageUrl,
+      pageUrl
+    });
+    currentStatus = { state: "idle" };
+  }
+
+  debug("subtitle URL candidate received", {
+    tabId,
+    state: currentStatus.state,
+    subtitleUrl
+  });
+
+  if (!["idle", "looking", "found", "running"].includes(currentStatus.state)) {
+    debug("ignoring subtitle URL because tab is not available for capture", {
+      tabId,
+      state: currentStatus.state
+    });
+    return currentStatus;
+  }
+
+  if (currentStatus.state === "running" && activeDownloadsByTab.get(tabId)) {
+    debug("ignoring duplicate subtitle URL while download is running", {
+      tabId,
+      subtitleUrl
+    });
+    return currentStatus;
+  }
+
+  const generationSubtitleUrl = normalizeSubtitleTrackUrl(subtitleUrl);
+  if (generationSubtitleUrl !== subtitleUrl) {
+    debug("subtitle URL track replaced for generation", {
+      from: SUBTITLE_TRACK_FROM,
+      to: SUBTITLE_TRACK_TO,
+      originalUrl: subtitleUrl,
+      generationSubtitleUrl
+    });
+  }
+
+  const segmentInfo = getSegmentInfo(generationSubtitleUrl);
+  if (!segmentInfo) {
+    debug("candidate did not match segment_<number>.vtt pattern", generationSubtitleUrl);
+    return currentStatus;
+  }
+
+  debug("matched subtitle segment URL", segmentInfo);
+  debug("generation will use base URL and start from segment_0.vtt", {
+    tabId,
+    baseUrl: segmentInfo.baseUrl,
+    candidateSegmentNumber: segmentInfo.firstSeenSegmentNumber,
+    startSegmentNumber: FIRST_SEGMENT_NUMBER
+  });
+
+  const foundStatus = {
+    ...currentStatus,
+    state: "found",
+    pageUrl,
+    candidateUrl: subtitleUrl,
+    generationCandidateUrl: generationSubtitleUrl,
+    candidateSource,
+    candidateAt: new Date().toISOString(),
+    baseUrl: segmentInfo.baseUrl,
+    startSegmentNumber: FIRST_SEGMENT_NUMBER,
+    segmentPrefix: segmentInfo.segmentPrefix,
+    segmentSuffix: segmentInfo.segmentSuffix,
+    firstSeenSegmentNumber: segmentInfo.firstSeenSegmentNumber,
+    filename: currentStatus.filename || makeFileName(pageUrl),
+    srtFilename: currentStatus.srtFilename || makeFileName(pageUrl, "srt"),
+    error: null
+  };
+  await setStatus(tabId, foundStatus);
+
+  await downloadSequentialSegments({
+    tabId,
+    pageUrl,
+    segmentPrefix: segmentInfo.baseUrl,
+    segmentSuffix: segmentInfo.segmentSuffix,
+    candidateUrl: subtitleUrl,
+    generationCandidateUrl: generationSubtitleUrl,
+    candidateSource,
+    firstSeenSegmentNumber: segmentInfo.firstSeenSegmentNumber
+  });
+
+  return getStatus(tabId);
+}
+
+async function ensureOffscreenDocument() {
+  if (await chrome.offscreen.hasDocument()) return;
+
+  if (!creatingOffscreen) {
+    creatingOffscreen = chrome.offscreen.createDocument({
+      url: OFFSCREEN_URL,
+      reasons: ["DOM_PARSER"],
+      justification: "Parse the TV2 Play MPEG-DASH manifest and TTML subtitle XML."
+    });
+  }
+
+  try {
+    await creatingOffscreen;
+  } catch (error) {
+    // A concurrent request may have created it first; ignore that specific race.
+    if (!/single offscreen document/i.test(String(error?.message || error))) throw error;
+  } finally {
+    creatingOffscreen = null;
+  }
+}
+
+async function startTv2Extraction(tabId, pageUrl, mpdUrl) {
+  let currentStatus = await getStatus(tabId);
+  if (currentStatus.pageUrl && currentStatus.pageUrl !== pageUrl) {
+    debug("resetting stale tab status for new TV2 page URL", {
+      tabId,
+      previousPageUrl: currentStatus.pageUrl,
+      pageUrl
+    });
+    currentStatus = { state: "idle" };
+  }
+
+  if (!["idle", "looking", "found"].includes(currentStatus.state)) {
+    debug("ignoring TV2 manifest because tab is not available for capture", {
+      tabId,
+      state: currentStatus.state
+    });
+    return currentStatus;
+  }
+
+  if (activeDownloadsByTab.get(tabId)) {
+    debug("TV2 extraction already running for tab", tabId);
+    return currentStatus;
+  }
+
+  debug("starting TV2 DASH subtitle extraction", { tabId, pageUrl, mpdUrl });
+  activeDownloadsByTab.set(tabId, true);
+
+  const status = {
+    state: "running",
+    startedAt: new Date().toISOString(),
+    pageUrl,
+    candidateUrl: mpdUrl,
+    generationCandidateUrl: mpdUrl,
+    candidateSource: "tv2-mpd",
+    candidateAt: new Date().toISOString(),
+    baseUrl: mpdUrl,
+    mpdUrl,
+    segmentCount: 0,
+    lastTriedUrl: mpdUrl,
+    filename: makeFileName(pageUrl),
+    srtFilename: makeFileName(pageUrl, "srt"),
+    dataUrl: null,
+    srtDataUrl: null,
+    error: null
+  };
+  await setStatus(tabId, status);
+
+  try {
+    await ensureOffscreenDocument();
+
+    const result = await chrome.runtime.sendMessage({
+      target: "offscreen",
+      type: "TV2_EXTRACT",
+      mpdUrl,
+      language: "da",
+      tabId
+    });
+
+    if (!result?.ok) throw new Error(result?.error || "TV2 subtitle extraction failed.");
+
+    const finalVtt = result.vtt;
+    const finalSrt = convertVttToSrt(finalVtt);
+
+    status.state = "ready";
+    status.finishedAt = new Date().toISOString();
+    status.segmentCount = result.cueCount || 0;
+    status.dataUrl = `data:text/vtt;charset=utf-8,${encodeURIComponent(finalVtt)}`;
+    status.srtDataUrl = `data:application/x-subrip;charset=utf-8,${encodeURIComponent(finalSrt)}`;
+    await setStatus(tabId, status);
+    debug("TV2 subtitle file ready", {
+      tabId,
+      cueCount: status.segmentCount,
+      filename: status.filename,
+      srtFilename: status.srtFilename
+    });
+  } catch (error) {
+    status.state = "error";
+    status.error = error?.message || String(error);
+    await setStatus(tabId, status);
+    warn("TV2 subtitle extraction failed", error);
+  } finally {
+    activeDownloadsByTab.delete(tabId);
+    debug("TV2 download lock cleared", tabId);
+  }
+
+  return getStatus(tabId);
+}
+
+// Routes a captured resource URL to the right extractor based on the page it
+// came from: DR TV stitches sequential .vtt segments; TV2 Play parses a DASH MPD.
+async function routeCandidateUrl(tabId, pageUrl, url, source) {
+  if (isTv2EpisodeUrl(pageUrl)) {
+    if (TV2_MPD_RE.test(url)) return startTv2Extraction(tabId, pageUrl, url);
+    return getStatus(tabId);
+  }
+
+  if (isDrTvEpisodeUrl(pageUrl)) {
+    return startDownloadFromSubtitleUrl(tabId, pageUrl, url, source);
+  }
+
+  return getStatus(tabId);
+}
+
+async function triggerDownload(format = "vtt") {
+  const tab = await getActiveTab();
+  const isSrt = format === "srt";
+  debug("DOWNLOAD_READY_FILE active tab", { id: tab?.id, url: tab?.url, format });
+
+  if (typeof tab?.id !== "number") {
+    warn("cannot trigger download because there is no active tab");
+    return { state: "error", error: "No active tab found." };
+  }
+
+  const status = await getStatus(tab.id);
+  const dataUrl = isSrt ? status.srtDataUrl : status.dataUrl;
+  const filename = isSrt
+    ? status.srtFilename || makeFileName(status.pageUrl, "srt")
+    : status.filename || makeFileName(status.pageUrl);
+
+  if (!["ready", "downloaded"].includes(status.state) || !dataUrl) {
+    warn("download requested before subtitle file was ready", status);
+    return { ...status, error: `The ${format.toUpperCase()} subtitle file is not ready yet.` };
+  }
+
+  await chrome.downloads.download({
+    url: dataUrl,
+    filename,
+    saveAs: true
+  });
+  debug("browser download prompt opened", { tabId: tab.id, filename, format });
+
+  const downloadedStatus = {
+    ...status,
+    state: "downloaded",
+    downloadedAt: new Date().toISOString(),
+    lastDownloadedFormat: format
+  };
+  await setStatus(tab.id, downloadedStatus);
+  return downloadedStatus;
+}
+
+
+chrome.webRequest.onBeforeRequest.addListener(
+  details => {
+    void (async () => {
+      debug("webRequest observed", {
+        tabId: details.tabId,
+        url: details.url
+      });
+
+      if (details.tabId < 0) return;
+
+      const tab = await chrome.tabs.get(details.tabId).catch(() => null);
+      if (!tab?.url || !isDrTvEpisodeUrl(tab.url)) {
+        debug("webRequest ignored because tab is not a DR TV page", {
+          tabId: details.tabId,
+          pageUrl: tab?.url
+        });
+        return;
+      }
+
+      await startDownloadFromSubtitleUrl(details.tabId, tab.url, details.url, "webRequest");
+    })().catch(error => warn("webRequest handler failed", error));
+  },
+  { urls: ["https://drod22a.akamaized.net/*"] }
+);
+
+// TV2 Play: watch for the DASH manifest (single.mpd) request on afspil pages.
+chrome.webRequest.onBeforeRequest.addListener(
+  details => {
+    void (async () => {
+      if (details.tabId < 0) return;
+      if (!TV2_MPD_RE.test(details.url)) return;
+
+      const tab = await chrome.tabs.get(details.tabId).catch(() => null);
+      if (!tab?.url || !isTv2EpisodeUrl(tab.url)) return;
+
+      debug("TV2 manifest observed", { tabId: details.tabId, url: details.url });
+      await startTv2Extraction(details.tabId, tab.url, details.url);
+    })().catch(error => warn("TV2 webRequest handler failed", error));
+  },
+  { urls: ["*://*.akamaized.net/*"] }
+);
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.target === "offscreen") return false;
+  (async () => {
+    debug("message received", {
+      type: message?.type,
+      senderTabId: sender.tab?.id,
+      senderUrl: sender.tab?.url
+    });
+
+    if (message?.type === "START_LOOKING") {
+      sendResponse(await startLooking());
+      return;
+    }
+
+    if (message?.type === "SUBTITLE_HIT") {
+      const tabId = sender.tab?.id;
+      const pageUrl = sender.tab?.url;
+      if (typeof tabId !== "number" || !pageUrl || !isSupportedPageUrl(pageUrl)) {
+        debug("SUBTITLE_HIT ignored because sender is not a supported tab", {
+          tabId,
+          pageUrl
+        });
+        sendResponse({ state: "ignored" });
+        return;
+      }
+
+      sendResponse(await routeCandidateUrl(
+        tabId,
+        pageUrl,
+        message.hit.url,
+        message.hit.source || "content-script"
+      ));
+      return;
+    }
+
+    if (message?.type === "TV2_PROGRESS") {
+      const { tabId, done, total } = message;
+      if (typeof tabId === "number") {
+        const status = await getStatus(tabId);
+        if (status.state === "running") {
+          status.segmentCount = done;
+          status.segmentTotal = total;
+          await setStatus(tabId, status);
+        }
+      }
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (message?.type === "GET_STATUS") {
+      const tab = await getActiveTab();
+      if (typeof tab?.id !== "number") {
+        sendResponse({ state: "unknown" });
+        return;
+      }
+      sendResponse(await getStatus(tab.id));
+      return;
+    }
+
+    if (message?.type === "DOWNLOAD_READY_FILE") {
+      sendResponse(await triggerDownload(message.format || "vtt"));
+      return;
+    }
+
+    if (message?.type === "UPLOAD_SUBTITLE_FILE") {
+      const tab = await getActiveTab();
+      if (typeof tab?.id !== "number") {
+        sendResponse({ state: "error", error: "No active tab found." });
+        return;
+      }
+
+      const { content, format, filename } = message;
+      try {
+        let vttContent, srtContent;
+        if (format === "srt") {
+          vttContent = convertSrtToVtt(content);
+          srtContent = content;
+        } else {
+          vttContent = content;
+          srtContent = convertVttToSrt(content);
+        }
+
+        const baseName = filename.replace(/\.(vtt|srt)$/i, "");
+        const status = {
+          state: "ready",
+          pageUrl: tab.url || "",
+          filename: `${baseName}.vtt`,
+          srtFilename: `${baseName}.srt`,
+          dataUrl: `data:text/vtt;charset=utf-8,${encodeURIComponent(vttContent)}`,
+          srtDataUrl: `data:application/x-subrip;charset=utf-8,${encodeURIComponent(srtContent)}`,
+          error: null
+        };
+        await setStatus(tab.id, status);
+
+        if (isTv2EpisodeUrl(tab.url || "")) {
+          const cues = parseVttToCues(vttContent);
+          debug("sending custom cues to TV2 subtitle injector", { tabId: tab.id, count: cues.length });
+          chrome.tabs.sendMessage(tab.id, { type: "TV2_INJECT_SUBTITLES", cues, label: baseName })
+            .catch(e => debug("TV2_INJECT_SUBTITLES send failed (content script may not be present)", e.message));
+        } else {
+          chrome.tabs.sendMessage(tab.id, { type: "INJECT_TRACK", vttContent, label: baseName })
+            .catch(e => debug("INJECT_TRACK send failed (content script may not be present)", e.message));
+        }
+
+        sendResponse(status);
+      } catch (error) {
+        sendResponse({ state: "error", error: error?.message || "Failed to process subtitle file." });
+      }
+      return;
+    }
+
+    sendResponse({ state: "ignored" });
+  })().catch(error => {
+    warn("message handler failed", error);
+    sendResponse({ state: "error", error: error?.message || String(error) });
+  });
+
+  return true;
+});
+
+debug("service worker loaded", {
+  subtitleUrlPrefix: SUBTITLE_URL_PREFIX,
+  drPagePathPrefixes: DR_PAGE_PATH_PREFIXES,
+  tv2PagePathPrefix: TV2_PAGE_PATH_PREFIX
+});

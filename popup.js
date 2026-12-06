@@ -1,0 +1,234 @@
+const statusEl = document.getElementById("status");
+const actionsEl = document.getElementById("actions");
+const downloadVttButton = document.getElementById("download-vtt");
+const downloadSrtButton = document.getElementById("download-srt");
+const uploadBtn = document.getElementById("upload-btn");
+const injectFile = document.getElementById("inject-file");
+const uploadHint = document.getElementById("upload-hint");
+const DEBUG = true;
+let pollTimer = null;
+
+function debug(...args) {
+  if (DEBUG) console.log("[DR VTT popup]", ...args);
+}
+
+function warn(...args) {
+  if (DEBUG) console.warn("[DR VTT popup]", ...args);
+}
+
+function sendMessage(message) {
+  debug("sending message", message);
+  return new Promise(resolve => {
+    chrome.runtime.sendMessage(message, response => {
+      if (chrome.runtime.lastError) {
+        warn("message failed", {
+          type: message.type,
+          error: chrome.runtime.lastError.message
+        });
+        resolve({ state: "error", error: chrome.runtime.lastError.message });
+        return;
+      }
+
+      debug("received response", { type: message.type, response });
+      resolve(response);
+    });
+  });
+}
+
+function render(status) {
+  debug("render", status);
+  actionsEl.hidden = true;
+  downloadVttButton.disabled = false;
+  downloadSrtButton.disabled = false;
+  downloadVttButton.textContent = "Download VTT";
+  downloadSrtButton.textContent = "Download SRT";
+
+  if (!status || status.state === "idle" || status.state === "looking") {
+    statusEl.innerHTML = renderPanel({
+      tone: "waiting",
+      spinning: true,
+      title: "Looking for subtitles",
+      subtitle: "Start or seek playback if nothing happens.",
+      status
+    });
+    return;
+  }
+
+  if (status.state === "found") {
+    statusEl.innerHTML = renderPanel({
+      tone: "active",
+      spinning: true,
+      title: "Subtitles found",
+      subtitle: "Preparing download files.",
+      status
+    });
+    return;
+  }
+
+  if (status.state === "running") {
+    statusEl.innerHTML = renderPanel({
+      tone: "active",
+      spinning: true,
+      title: "Subtitles found",
+      subtitle: status.segmentTotal ? `Fetching subtitle segments: ${status.segmentCount || 0} / ${status.segmentTotal}` : "Preparing download files.",
+      status
+    });
+    return;
+  }
+
+  if (status.state === "ready") {
+    statusEl.innerHTML = renderPanel({
+      tone: "success",
+      title: "Subtitles found",
+      subtitle: "Ready to download.",
+      status
+    });
+    showDownloadButtons(status);
+    return;
+  }
+
+  if (status.state === "downloaded") {
+    statusEl.innerHTML = renderPanel({
+      tone: "success",
+      title: "Subtitles found",
+      subtitle: "Ready to download.",
+      status
+    });
+    showDownloadButtons(status);
+    return;
+  }
+
+  if (status.state === "error") {
+    statusEl.innerHTML = renderPanel({
+      tone: "error",
+      title: "Could not make subtitle file",
+      subtitle: status.error || "Something went wrong.",
+      status
+    });
+    return;
+  }
+
+  statusEl.textContent = JSON.stringify(status, null, 2);
+}
+
+function renderPanel({ tone, spinning = false, title, subtitle, status = {} }) {
+  const icon = spinning
+    ? `<span class="spinner"></span>`
+    : `<span class="dot dot-${tone}"></span>`;
+
+  return `
+    <div class="status-line">
+      ${icon}
+      <div>
+        <div class="status-title">${escapeHtml(title)}</div>
+        <div class="muted">${escapeHtml(subtitle)}</div>
+      </div>
+    </div>
+    ${renderMeta(status)}
+  `;
+}
+
+function renderMeta(status) {
+  const rows = [];
+
+  if (status.filename) {
+    rows.push(["VTT", status.filename]);
+  }
+
+  if (status.srtFilename) {
+    rows.push(["SRT", status.srtFilename]);
+  }
+
+  if (!rows.length) return "";
+
+  return `
+    <div class="meta">
+      ${rows.map(([label, value]) => `
+        <div class="meta-row">
+          <span>${escapeHtml(label)}</span>
+          <strong>${escapeHtml(value)}</strong>
+        </div>
+      `).join("")}
+    </div>
+  `;
+}
+
+function showDownloadButtons(status) {
+  actionsEl.hidden = false;
+  downloadVttButton.hidden = !status.dataUrl;
+  downloadSrtButton.hidden = !status.srtDataUrl;
+
+  if (status.lastDownloadedFormat === "vtt") {
+    downloadVttButton.textContent = "VTT again";
+  }
+
+  if (status.lastDownloadedFormat === "srt") {
+    downloadSrtButton.textContent = "SRT again";
+  }
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
+}
+
+async function refresh() {
+  debug("polling status");
+  const status = await sendMessage({ type: "GET_STATUS" });
+  render(status);
+}
+
+async function init() {
+  debug("popup opened");
+  render(await sendMessage({ type: "START_LOOKING" }));
+  pollTimer = setInterval(refresh, 700);
+}
+
+downloadVttButton.addEventListener("click", async () => {
+  debug("download VTT button clicked");
+  downloadVttButton.disabled = true;
+  statusEl.textContent = "Starting VTT download...";
+  render(await sendMessage({ type: "DOWNLOAD_READY_FILE", format: "vtt" }));
+});
+
+downloadSrtButton.addEventListener("click", async () => {
+  debug("download SRT button clicked");
+  downloadSrtButton.disabled = true;
+  statusEl.textContent = "Starting SRT download...";
+  render(await sendMessage({ type: "DOWNLOAD_READY_FILE", format: "srt" }));
+});
+
+uploadBtn.addEventListener("click", () => injectFile.click());
+
+injectFile.addEventListener("change", async () => {
+  const file = injectFile.files[0];
+  if (!file) return;
+
+  uploadBtn.disabled = true;
+  uploadBtn.textContent = "Processing…";
+  uploadHint.textContent = file.name;
+
+  try {
+    const content = await file.text();
+    const format = file.name.toLowerCase().endsWith(".srt") ? "srt" : "vtt";
+    render(await sendMessage({ type: "UPLOAD_SUBTITLE_FILE", content, format, filename: file.name }));
+  } catch (err) {
+    warn("upload failed", err);
+    render({ state: "error", error: err?.message || "Failed to read file." });
+  } finally {
+    uploadBtn.disabled = false;
+    uploadBtn.textContent = "Choose…";
+    injectFile.value = "";
+  }
+});
+
+window.addEventListener("unload", () => {
+  debug("popup closing");
+  if (pollTimer) clearInterval(pollTimer);
+});
+
+init();
