@@ -6,6 +6,11 @@ const uploadBtn = document.getElementById("upload-btn");
 const injectFile = document.getElementById("inject-file");
 const uploadHint = document.getElementById("upload-hint");
 const DEBUG = globalThis.TEKSTIV_DEBUG === true; // set in debug-config.js
+// VTT download is switched off for now: only the SRT button and filename are
+// shown. Set to true to bring the VTT button back (the background still
+// builds both files).
+const SHOW_VTT_DOWNLOAD = false;
+downloadVttButton.hidden = !SHOW_VTT_DOWNLOAD;
 let pollTimer = null;
 
 function debug(...args) {
@@ -25,7 +30,7 @@ function sendMessage(message) {
           type: message.type,
           error: chrome.runtime.lastError.message
         });
-        resolve({ state: "error", error: chrome.runtime.lastError.message });
+        resolve({ state: "error", error: chrome.runtime.lastError.message, messageFailed: true });
         return;
       }
 
@@ -33,6 +38,12 @@ function sendMessage(message) {
       resolve(response);
     });
   });
+}
+
+// True once the finished subtitle files exist and can be downloaded. The
+// filenames and the download buttons are only shown in this state.
+function isDownloadable(status) {
+  return ["ready", "downloaded"].includes(status?.state) && status.hasFiles === true;
 }
 
 function render(status) {
@@ -132,9 +143,10 @@ function renderPanel({ tone, spinning = false, title, subtitle, status = {} }) {
 }
 
 function renderMeta(status) {
+  if (!isDownloadable(status)) return "";
   const rows = [];
 
-  if (status.filename) {
+  if (SHOW_VTT_DOWNLOAD && status.filename) {
     rows.push(["VTT", status.filename]);
   }
 
@@ -157,9 +169,8 @@ function renderMeta(status) {
 }
 
 function showDownloadButtons(status) {
+  if (!isDownloadable(status)) return;
   actionsEl.hidden = false;
-  downloadVttButton.hidden = !status.hasFiles;
-  downloadSrtButton.hidden = !status.hasFiles;
 
   if (status.lastDownloadedFormat === "vtt") {
     downloadVttButton.textContent = "VTT again";
@@ -182,6 +193,10 @@ function escapeHtml(value) {
 async function refresh() {
   debug("polling status");
   const status = await sendMessage({ type: "GET_STATUS" });
+  // A failed poll (e.g. the service worker restarting) says nothing about the
+  // tab; keep showing the last status instead of flashing an error and hiding
+  // the download buttons. The next poll will catch up.
+  if (status?.messageFailed) return;
   render(status);
 }
 

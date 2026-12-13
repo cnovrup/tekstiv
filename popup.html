@@ -76,13 +76,18 @@
       cursor: default;
       opacity: 0.55;
     }
+    /* Author display rules (like .actions' flex) override the hidden
+       attribute's default display:none, so restore it explicitly. */
+    [hidden] {
+      display: none !important;
+    }
     .actions {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
+      display: flex;
       gap: 8px;
       margin-top: 12px;
     }
     .actions button {
+      flex: 1;
       margin-top: 0;
     }
     .secondary {
@@ -152,11 +157,11 @@
   </style>
 </head>
 <body>
-  <h1>Tekstiv <span class="muted" style="font-weight:400">· DR TV &amp; TV2 Play</span></h1>
+  <h1>Tekstiv</h1>
   <div class="card">
     <div id="status" class="muted">Looking for subtitles...</div>
     <div id="actions" class="actions" hidden>
-      <button id="download-vtt">Download VTT</button>
+      <button id="download-vtt" hidden>Download VTT</button>
       <button id="download-srt">Download SRT</button>
     </div>
   </div>

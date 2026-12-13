@@ -132,14 +132,18 @@ describe("status and file storage", () => {
     assert.equal(env.downloads.length, 0);
   });
 
-  test("clears status and files when the tab reloads or closes", async () => {
+  // Delivers a runtime message as if sent from tab 1 and resolves with the reply.
+  function sendFromTab(env, message, sender = { tab: { id: 1, url: DR_PAGE }, frameId: 0 }) {
+    return new Promise(resolve => env.listeners["runtime.onMessage"](message, sender, resolve));
+  }
+
+  test("clears status and files when a new page loads in the tab or it closes", async () => {
     const env = loadBackground();
     stubSegments(env, n => (n < 2 ? 200 : 404));
     await runDrDownload(env);
     assert.ok(env.store["status:1"] && env.store["files:1"]);
 
-    env.listeners["tabs.onUpdated"](1, { status: "loading" });
-    await new Promise(resolve => setImmediate(resolve));
+    await sendFromTab(env, { type: "PAGE_LOADED" });
     assert.equal(env.store["status:1"], undefined);
     assert.equal(env.store["files:1"], undefined);
 
@@ -149,12 +153,33 @@ describe("status and file storage", () => {
     assert.equal(env.store["status:2"], undefined);
   });
 
-  test("ignores tab updates other than a reload starting", async () => {
+  test("keeps the finished file when an iframe loads", async () => {
     const env = loadBackground();
-    env.store["status:1"] = { state: "ready" };
-    env.listeners["tabs.onUpdated"](1, { status: "complete" });
-    await new Promise(resolve => setImmediate(resolve));
+    env.store["status:1"] = { state: "ready", pageUrl: DR_PAGE, hasFiles: true };
+    await sendFromTab(env, { type: "PAGE_LOADED" }, { tab: { id: 1, url: DR_PAGE }, frameId: 7 });
     assert.equal(env.store["status:1"].state, "ready");
+  });
+
+  test("reopening the popup keeps the file when only the query or hash changed", async () => {
+    const env = loadBackground();
+    env.store["status:1"] = { state: "ready", pageUrl: DR_PAGE, hasFiles: true };
+    env.store["files:1"] = { vtt: "WEBVTT\n", srt: "" };
+    env.activeTab = { id: 1, url: `${DR_PAGE}?t=120#player` };
+
+    const status = await env.bg.startLooking();
+    assert.equal(status.state, "ready");
+    assert.ok(env.store["files:1"]);
+  });
+
+  test("reopening the popup on a different episode starts over", async () => {
+    const env = loadBackground();
+    env.store["status:1"] = { state: "ready", pageUrl: DR_PAGE, hasFiles: true };
+    env.store["files:1"] = { vtt: "WEBVTT\n", srt: "" };
+    env.activeTab = { id: 1, url: "https://www.dr.dk/drtv/episode/other_456" };
+
+    const status = await env.bg.startLooking();
+    assert.equal(status.state, "looking");
+    assert.equal(env.store["files:1"], undefined);
   });
 });
 

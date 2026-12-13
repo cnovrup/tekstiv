@@ -97,6 +97,20 @@ function isTv2EpisodeUrl(urlString) {
   }
 }
 
+// True when both URLs are the same episode page. Query strings and hashes are
+// ignored: the players can rewrite them during playback, and treating that as a
+// new page would throw away a finished subtitle file.
+function isSamePage(a, b) {
+  if (!a || !b) return false;
+  try {
+    const urlA = new URL(a);
+    const urlB = new URL(b);
+    return urlA.origin === urlB.origin && urlA.pathname === urlB.pathname;
+  } catch {
+    return a === b;
+  }
+}
+
 function isSupportedPageUrl(urlString) {
   return isDrTvEpisodeUrl(urlString) || isTv2EpisodeUrl(urlString);
 }
@@ -361,7 +375,7 @@ async function startLooking() {
   const isStaleInProgress = ["found", "running"].includes(existing.state) && !activeDownloadsByTab.get(tab.id);
   const isReusable = ["looking", "found", "running", "ready", "downloaded"].includes(existing.state) ||
     (existing.state === "error" && existing.candidateUrl);
-  if (isReusable && !isStaleInProgress && existing.pageUrl === tab.url) {
+  if (isReusable && !isStaleInProgress && isSamePage(existing.pageUrl, tab.url)) {
     debug("reusing existing status", existing);
     return existing;
   }
@@ -498,7 +512,7 @@ async function downloadSequentialSegments({
 
 async function startDownloadFromSubtitleUrl(tabId, pageUrl, subtitleUrl, candidateSource = "unknown") {
   let currentStatus = await getStatus(tabId);
-  if (currentStatus.pageUrl && currentStatus.pageUrl !== pageUrl) {
+  if (currentStatus.pageUrl && !isSamePage(currentStatus.pageUrl, pageUrl)) {
     debug("resetting stale tab status for new page URL", {
       tabId,
       previousPageUrl: currentStatus.pageUrl,
@@ -609,7 +623,7 @@ async function ensureOffscreenDocument() {
 
 async function startTv2Extraction(tabId, pageUrl, mpdUrl) {
   let currentStatus = await getStatus(tabId);
-  if (currentStatus.pageUrl && currentStatus.pageUrl !== pageUrl) {
+  if (currentStatus.pageUrl && !isSamePage(currentStatus.pageUrl, pageUrl)) {
     debug("resetting stale tab status for new TV2 page URL", {
       tabId,
       previousPageUrl: currentStatus.pageUrl,
@@ -752,16 +766,6 @@ async function triggerDownload(format = "vtt") {
 }
 
 
-// A reload starts the tab over: forget the previous result/error so the new
-// page load can capture subtitles again. (URL changes are already handled by
-// the pageUrl comparison in the extractors.)
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (changeInfo.status !== "loading") return;
-  clearTabState(tabId)
-    .then(() => debug("status cleared for reloading tab", tabId))
-    .catch(error => warn("failed to clear status for reloading tab", error));
-});
-
 chrome.tabs.onRemoved.addListener(tabId => {
   activeDownloadsByTab.delete(tabId);
   clearTabState(tabId)
@@ -822,6 +826,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (message?.type === "START_LOOKING") {
       sendResponse(await startLooking());
+      return;
+    }
+
+    // Sent by subtitle-bridge.js when a new document starts in a tab's top
+    // frame, i.e. a real page load or reload. That starts the tab over, so
+    // forget the previous result/error. (tabs.onUpdated "loading" is not used
+    // for this: Chrome also fires it for iframe loads and history.pushState,
+    // which wiped finished subtitle files mid-playback.)
+    if (message?.type === "PAGE_LOADED") {
+      const tabId = sender.tab?.id;
+      if (typeof tabId === "number" && sender.frameId === 0) {
+        await clearTabState(tabId);
+        debug("status cleared for newly loaded page", tabId);
+      }
+      sendResponse({ ok: true });
       return;
     }
 

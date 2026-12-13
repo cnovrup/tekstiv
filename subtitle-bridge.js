@@ -14,6 +14,14 @@
 
   debug("bridge loaded", location.href);
 
+  // A new top-level document means the page was loaded or reloaded: let the
+  // background forget this tab's previous subtitle result.
+  if (window === window.top) {
+    chrome.runtime.sendMessage({ type: "PAGE_LOADED" }, () => {
+      if (chrome.runtime.lastError) warn("PAGE_LOADED not delivered", chrome.runtime.lastError.message);
+    });
+  }
+
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.type === "TV2_INJECT_SUBTITLES") {
       debug("forwarding custom cues to TV2 subtitle injector", {

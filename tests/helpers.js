@@ -41,7 +41,6 @@ function loadBackground() {
         }
       },
       tabs: {
-        onUpdated: listener("tabs.onUpdated"),
         onRemoved: listener("tabs.onRemoved"),
         async query() { return [env.activeTab]; },
         async get() { return env.activeTab; },
