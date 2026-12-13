@@ -1,7 +1,5 @@
 # Tekstiv
 
-*Sounds like* Tekst-TV *— subtitles for DR TV and TV2 Play.*
-
 A Manifest V3 Edge/Chrome extension that extracts subtitles from two Danish streaming services and offers `.srt` downloads.
 
 ## Compatibility
