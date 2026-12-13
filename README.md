@@ -8,7 +8,7 @@ A Manifest V3 Edge/Chrome extension that extracts subtitles from two Danish stre
 
 - **SRT only for now.** The popup offers a single **Download SRT** button. The VTT file is still built; set `SHOW_VTT_DOWNLOAD` in `popup.js` to `true` to show its button again.
 - **Files are named after the episode**, from the page title (e.g. `Borgen - Sæson 2 – Afsnit 3.srt`), falling back to the URL slug when the page has no usable title.
-- **Toolbar badge.** The icon shows a green `SRT` once a tab's subtitles are ready and a red `!` when extraction failed.
+- **Toolbar badge.** The icon shows a green `✓` once a tab's subtitles are ready and a red `!` when extraction failed.
 - **Try again.** A failed extraction can be rerun from the popup, from the subtitle URL or manifest it already found, without reloading the page.
 - **Dialogue only.** An option next to the download button leaves out sound descriptions (`[musik]`, `(DØR SMÆKKER)`), upper-case speaker labels (`PETER:`) and music-note-only lines. It is applied when downloading, so it can be switched on or off for a file that is already finished. It works by pattern matching, so an upper-case word followed by a colon at the start of a line (e.g. `OK:`) is also treated as a speaker label.
 - The download button and filename only appear once the subtitles are ready.
@@ -75,7 +75,7 @@ npm test
 6. Click the extension icon.
 7. Start or seek playback and wait for the subtitle/manifest request to appear.
 
-The popup updates when subtitles are found, and the toolbar icon shows a green `SRT` badge once they are ready. If extraction fails, click **Try again** in the popup (or reload the page). Once the combined subtitles are ready, the popup shows the file name, a **Download SRT** button and the **Dialogue only** option.
+The popup updates when subtitles are found, and the toolbar icon shows a green `✓` badge once they are ready. If extraction fails, click **Try again** in the popup (or reload the page). Once the combined subtitles are ready, the popup shows the file name, a **Download SRT** button and the **Dialogue only** option.
 
 ## Change the matched subtitle URL
 

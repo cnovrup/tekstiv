@@ -273,13 +273,13 @@ describe("episode file names", () => {
 });
 
 describe("toolbar badge", () => {
-  test("SRT when ready, ! on a failed extraction, cleared on a new page", async () => {
+  test("✓ when ready, ! on a failed extraction, cleared on a new page", async () => {
     const env = loadBackground();
     const flush = () => new Promise(resolve => setImmediate(resolve));
     stubSegments(env, n => (n < 2 ? 200 : 404));
     await runDrDownload(env);
     await flush();
-    assert.deepEqual(plain(env.badges[1]), { text: "SRT", color: "#137333" });
+    assert.deepEqual(plain(env.badges[1]), { text: "✓", color: "#137333" });
 
     await env.bg.setStatus(1, { state: "error", candidateUrl: "https://x", error: "HTTP 500" });
     await flush();

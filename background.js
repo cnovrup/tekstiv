@@ -76,13 +76,13 @@ async function clearTabState(tabId) {
   updateBadge(tabId, null);
 }
 
-// The toolbar icon shows a green "SRT" badge once a tab's file is ready and a
+// The toolbar icon shows a green ✓ badge once a tab's file is ready and a
 // red "!" when an extraction failed, so the popup needn't be opened to check.
 const BADGE_COLORS = { ready: "#137333", error: "#b3261e" };
 
 function badgeFor(status) {
   if (["ready", "downloaded"].includes(status?.state) && status.hasFiles) {
-    return { text: "SRT", color: BADGE_COLORS.ready };
+    return { text: "✓", color: BADGE_COLORS.ready };
   }
   // Only failed extractions; "not a supported page" errors have no candidate.
   if (status?.state === "error" && status.candidateUrl) {
