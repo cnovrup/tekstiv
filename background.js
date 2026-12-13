@@ -18,7 +18,52 @@ const TV2_PAGE_PATH_PREFIX = "/afspil/";
 const TV2_MPD_RE = /single\.mpd(?:[?#]|$)/i;
 const OFFSCREEN_URL = "tv2-offscreen.html";
 
+// The extraction running in each tab, as a run object ({ pageUrl }). A new page
+// in the tab (reload, navigating to another episode, closing the tab)
+// supersedes the run: it may still be fetching, but its results are dropped,
+// and the new page can start its own extraction straight away.
 const activeDownloadsByTab = new Map();
+
+class SupersededRunError extends Error {
+  constructor() {
+    super("The page changed while subtitles were being extracted.");
+  }
+}
+
+function startRun(tabId, pageUrl) {
+  const run = { pageUrl };
+  activeDownloadsByTab.set(tabId, run);
+  return run;
+}
+
+function isCurrentRun(tabId, run) {
+  return activeDownloadsByTab.get(tabId) === run;
+}
+
+function endRun(tabId, run) {
+  if (isCurrentRun(tabId, run)) activeDownloadsByTab.delete(tabId);
+}
+
+function supersedeRun(tabId) {
+  if (activeDownloadsByTab.delete(tabId)) debug("extraction superseded", tabId);
+}
+
+function supersedeRunForOtherPage(tabId, pageUrl) {
+  const run = activeDownloadsByTab.get(tabId);
+  if (run && !isSamePage(run.pageUrl, pageUrl)) supersedeRun(tabId);
+}
+
+// Writes an extraction's status, or throws SupersededRunError when the tab
+// has moved on, so a late result never overwrites the new page's state.
+async function setRunStatus(tabId, run, status) {
+  if (!isCurrentRun(tabId, run)) throw new SupersededRunError();
+  await setStatus(tabId, status);
+}
+
+async function setRunFiles(tabId, run, vtt, srt) {
+  if (!isCurrentRun(tabId, run)) throw new SupersededRunError();
+  await setFiles(tabId, vtt, srt);
+}
 let creatingOffscreen = null;
 
 function debug(...args) {
@@ -242,13 +287,22 @@ async function getEpisodeName(tabId) {
   }
 }
 
+// Names the files after the episode. A name read from the player is never
+// replaced by a page-title one (the overlay may just be hidden right now),
+// but a fresh player name replaces an older one.
 async function nameFilesAfterEpisode(tabId, status) {
   const episode = await getEpisodeName(tabId);
   if (!episode) return;
+  if (status.nameSource === "player" && episode.source !== "player") return;
   status.filename = `${episode.name}.vtt`;
   status.srtFilename = `${episode.name}.srt`;
   status.nameSource = episode.source;
 }
+
+// Statuses that plainly mean "no such segment". DR's CDN may also answer 403
+// past the last segment, but 403 (or 401) is also what an expired token
+// gives, so those are only accepted as the end after confirmEndOfSegments.
+const SEGMENT_MISSING_STATUSES = [404, 410];
 
 const SEGMENT_FETCH_ATTEMPTS = 3;
 const SEGMENT_RETRY_DELAYS_MS = [500, 1500];
@@ -283,6 +337,23 @@ async function fetchSegmentWithRetry(segmentUrl) {
   }
 
   throw new Error(`Subtitle segment could not be fetched after ${SEGMENT_FETCH_ATTEMPTS} attempts (${lastProblem}).`);
+}
+
+// Called when segment n answered with a client error after n-1 segments were
+// fetched. A 404/410 is the end. For other statuses (401/403 and the like),
+// the previous segment is fetched again: if it still loads, segment n just
+// doesn't exist; if it is refused too, access was lost (e.g. an expired CDN
+// token) and stopping here would silently cut the subtitles short.
+async function confirmEndOfSegments(endStatus, previousSegmentUrl) {
+  if (SEGMENT_MISSING_STATUSES.includes(endStatus)) return;
+  let recheckStatus;
+  try {
+    recheckStatus = (await fetch(previousSegmentUrl, { cache: "no-store" })).status;
+  } catch (error) {
+    recheckStatus = error?.message || String(error);
+  }
+  if (recheckStatus === 200) return;
+  throw new Error(`Subtitle segments stopped loading partway (HTTP ${endStatus}, the previous segment now gives ${typeof recheckStatus === "number" ? `HTTP ${recheckStatus}` : recheckStatus}). Try again, or reload the page.`);
 }
 
 // HLS WebVTT segments repeat cues that straddle a segment boundary. Drops cue
@@ -407,7 +478,10 @@ function parseVttCueBlocks(vttText) {
 // lines: it drops bracketed/parenthesised text, upper-case speaker labels and
 // lines of only music notes, then removes cues left without text.
 const SOUND_DESCRIPTION_RE = /\[[^\]]*\]|\([^)]*\)/g;
-const SPEAKER_LABEL_RE = /^((?:<[^>]+>)*\s*-?\s*)[A-ZÆØÅÄÖÜ][A-ZÆØÅÄÖÜ0-9 .'-]*[A-ZÆØÅÄÖÜ0-9.]:\s*/;
+// Speaker labels are upper-case letters (spaces, hyphens and apostrophes
+// allowed) and a colon not followed by a digit, so "KL. 12:00" and "TV2:"
+// stay. A short upper-case word such as "OK:" still looks like a name.
+const SPEAKER_LABEL_RE = /^((?:<[^>]+>)*\s*-?\s*)[A-ZÆØÅÄÖÜ][A-ZÆØÅÄÖÜ '-]*[A-ZÆØÅÄÖÜ]:(?!\d)\s*/;
 
 function cueLineText(line) {
   return line.replace(/<[^>]+>/g, "").replace(/^\s*-\s*/, "").trim();
@@ -504,8 +578,14 @@ async function startLooking() {
 
   const existing = await getStatus(tab.id);
   // "found"/"running" without an in-memory lock means the service worker was
-  // restarted mid-extraction; that status is stale, so start over.
+  // restarted mid-extraction. Restart it from the URL it had found: TV2 only
+  // requests its manifest once per page load, so waiting for a new request
+  // would leave the popup looking forever.
   const isStaleInProgress = ["found", "running"].includes(existing.state) && !activeDownloadsByTab.get(tab.id);
+  if (isStaleInProgress && existing.candidateUrl && isSamePage(existing.pageUrl, tab.url)) {
+    debug("restarting extraction interrupted by a service-worker restart", existing);
+    return rerunFromCandidate(tab.id, tab.url, existing);
+  }
   const isReusable = ["looking", "found", "running", "ready", "downloaded"].includes(existing.state) ||
     (existing.state === "error" && existing.candidateUrl);
   if (isReusable && !isStaleInProgress && isSamePage(existing.pageUrl, tab.url)) {
@@ -513,6 +593,7 @@ async function startLooking() {
     return existing;
   }
 
+  supersedeRunForOtherPage(tab.id, tab.url);
   const status = {
     state: "looking",
     startedAt: new Date().toISOString(),
@@ -549,6 +630,7 @@ async function downloadSequentialSegments({
   candidateSource,
   firstSeenSegmentNumber
 }) {
+  supersedeRunForOtherPage(tabId, pageUrl);
   if (activeDownloadsByTab.get(tabId)) {
     debug("download already running for tab", tabId);
     return;
@@ -560,7 +642,7 @@ async function downloadSequentialSegments({
     baseUrl: segmentPrefix,
     segmentSuffix
   });
-  activeDownloadsByTab.set(tabId, true);
+  const run = startRun(tabId, pageUrl);
 
   const status = {
     state: "running",
@@ -592,14 +674,17 @@ async function downloadSequentialSegments({
     for (let n = FIRST_SEGMENT_NUMBER; ; n += 1) {
       const segmentUrl = makeSegmentUrl(segmentPrefix, n, segmentSuffix);
       status.lastTriedUrl = segmentUrl;
-      await setStatus(tabId, status);
+      await setRunStatus(tabId, run, status);
       debug("fetching segment", { tabId, segmentNumber: n, segmentUrl });
 
       const result = await fetchSegmentWithRetry(segmentUrl);
       if (result.end !== undefined) {
+        if (segmentsFetched > 0) {
+          await confirmEndOfSegments(result.end, makeSegmentUrl(segmentPrefix, n - 1, segmentSuffix));
+        }
         status.stopStatus = result.end;
         status.stoppedAtUrl = segmentUrl;
-        await setStatus(tabId, status);
+        await setRunStatus(tabId, run, status);
         debug("stopping segment fetch: past the last segment", {
           tabId,
           segmentNumber: n,
@@ -614,19 +699,19 @@ async function downloadSequentialSegments({
       const segmentText = dropRepeatedCues(normalizeVttSegment(result.text, isFirstSegment), seenCueKeys);
       if (segmentText) parts.push(segmentText);
       status.segmentCount = segmentsFetched;
-      await setStatus(tabId, status);
+      await setRunStatus(tabId, run, status);
     }
 
     if (segmentsFetched === 0) throw new Error("No subtitle segments returned HTTP 200.");
 
     const finalVtt = parts.join("\n\n") + "\n";
     const finalSrt = convertVttToSrt(finalVtt);
-    await setFiles(tabId, finalVtt, finalSrt);
     await nameFilesAfterEpisode(tabId, status);
+    await setRunFiles(tabId, run, finalVtt, finalSrt);
     status.state = "ready";
     status.finishedAt = new Date().toISOString();
     status.hasFiles = true;
-    await setStatus(tabId, status);
+    await setRunStatus(tabId, run, status);
     debug("subtitle file ready", {
       tabId,
       segmentCount: status.segmentCount,
@@ -634,17 +719,22 @@ async function downloadSequentialSegments({
       srtFilename: status.srtFilename
     });
   } catch (error) {
+    if (error instanceof SupersededRunError) {
+      debug("dropping result of superseded DR download", { tabId, pageUrl });
+      return;
+    }
     status.state = "error";
     status.error = error?.message || String(error);
-    await setStatus(tabId, status);
+    await setRunStatus(tabId, run, status).catch(() => {});
     warn("subtitle download failed", error);
   } finally {
-    activeDownloadsByTab.delete(tabId);
+    endRun(tabId, run);
     debug("download lock cleared", tabId);
   }
 }
 
 async function startDownloadFromSubtitleUrl(tabId, pageUrl, subtitleUrl, candidateSource = "unknown") {
+  supersedeRunForOtherPage(tabId, pageUrl);
   let currentStatus = await getStatus(tabId);
   if (currentStatus.pageUrl && !isSamePage(currentStatus.pageUrl, pageUrl)) {
     debug("resetting stale tab status for new page URL", {
@@ -756,6 +846,7 @@ async function ensureOffscreenDocument() {
 }
 
 async function startTv2Extraction(tabId, pageUrl, mpdUrl) {
+  supersedeRunForOtherPage(tabId, pageUrl);
   let currentStatus = await getStatus(tabId);
   if (currentStatus.pageUrl && !isSamePage(currentStatus.pageUrl, pageUrl)) {
     debug("resetting stale tab status for new TV2 page URL", {
@@ -783,7 +874,7 @@ async function startTv2Extraction(tabId, pageUrl, mpdUrl) {
   }
 
   debug("starting TV2 DASH subtitle extraction", { tabId, pageUrl, mpdUrl });
-  activeDownloadsByTab.set(tabId, true);
+  const run = startRun(tabId, pageUrl);
 
   const status = {
     state: "running",
@@ -820,13 +911,13 @@ async function startTv2Extraction(tabId, pageUrl, mpdUrl) {
     const finalVtt = result.vtt;
     const finalSrt = convertVttToSrt(finalVtt);
 
-    await setFiles(tabId, finalVtt, finalSrt);
     await nameFilesAfterEpisode(tabId, status);
+    await setRunFiles(tabId, run, finalVtt, finalSrt);
     status.state = "ready";
     status.finishedAt = new Date().toISOString();
     status.segmentCount = result.cueCount || 0;
     status.hasFiles = true;
-    await setStatus(tabId, status);
+    await setRunStatus(tabId, run, status);
     debug("TV2 subtitle file ready", {
       tabId,
       cueCount: status.segmentCount,
@@ -834,12 +925,16 @@ async function startTv2Extraction(tabId, pageUrl, mpdUrl) {
       srtFilename: status.srtFilename
     });
   } catch (error) {
+    if (error instanceof SupersededRunError) {
+      debug("dropping result of superseded TV2 extraction", { tabId, pageUrl });
+      return getStatus(tabId);
+    }
     status.state = "error";
     status.error = error?.message || String(error);
-    await setStatus(tabId, status);
+    await setRunStatus(tabId, run, status).catch(() => {});
     warn("TV2 subtitle extraction failed", error);
   } finally {
-    activeDownloadsByTab.delete(tabId);
+    endRun(tabId, run);
     debug("TV2 download lock cleared", tabId);
   }
 
@@ -861,9 +956,27 @@ async function routeCandidateUrl(tabId, pageUrl, url, source) {
   return getStatus(tabId);
 }
 
-// Re-runs a failed extraction from the subtitle URL / manifest it found,
-// without reloading the page. Responds at once with a "looking" status; the
-// popup's polling shows the progress from there.
+// Starts an extraction again from the subtitle URL / manifest an earlier
+// attempt found, without reloading the page. Responds at once with a
+// "looking" status; the popup's polling shows the progress from there.
+async function rerunFromCandidate(tabId, pageUrl, previous) {
+  const lookingStatus = {
+    state: "looking",
+    startedAt: new Date().toISOString(),
+    pageUrl,
+    filename: previous.filename,
+    srtFilename: previous.srtFilename,
+    hasFiles: false,
+    error: null
+  };
+  await clearTabState(tabId);
+  await setStatus(tabId, lookingStatus);
+
+  routeCandidateUrl(tabId, pageUrl, previous.candidateUrl, previous.candidateSource || "retry")
+    .catch(error => warn("rerun failed", error));
+  return lookingStatus;
+}
+
 async function retryExtraction() {
   const tab = await getActiveTab();
   if (typeof tab?.id !== "number") return { state: "error", error: "No active tab found." };
@@ -877,21 +990,7 @@ async function retryExtraction() {
   }
 
   debug("retrying extraction", { tabId: tab.id, candidateUrl: status.candidateUrl });
-  const lookingStatus = {
-    state: "looking",
-    startedAt: new Date().toISOString(),
-    pageUrl: tab.url,
-    filename: status.filename,
-    srtFilename: status.srtFilename,
-    hasFiles: false,
-    error: null
-  };
-  await clearTabState(tab.id);
-  await setStatus(tab.id, lookingStatus);
-
-  routeCandidateUrl(tab.id, tab.url, status.candidateUrl, status.candidateSource || "retry")
-    .catch(error => warn("retry failed", error));
-  return lookingStatus;
+  return rerunFromCandidate(tab.id, tab.url, status);
 }
 
 async function triggerDownload(format = "vtt") {
@@ -906,9 +1005,10 @@ async function triggerDownload(format = "vtt") {
 
   const status = await getStatus(tab.id);
   // TV2's episode heading is part of the player overlay, which may not have
-  // been on the page when the file was finished; ask again now. Uploaded
+  // been on the page (or not yet showing this episode) when the file was
+  // finished; ask again now. Uploaded
   // files (no candidate URL) keep the uploaded file's name.
-  if (status.candidateUrl && status.nameSource !== "player") {
+  if (status.candidateUrl) {
     await nameFilesAfterEpisode(tab.id, status);
   }
   const files = status.hasFiles ? await getFiles(tab.id) : null;
@@ -1015,6 +1115,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message?.type === "PAGE_LOADED") {
       const tabId = sender.tab?.id;
       if (typeof tabId === "number" && sender.frameId === 0) {
+        supersedeRun(tabId);
         await clearTabState(tabId);
         debug("status cleared for newly loaded page", tabId);
       }
@@ -1044,10 +1145,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (message?.type === "TV2_PROGRESS") {
-      const { tabId, done, total } = message;
+      const { tabId, done, total } = message; // message.mpdUrl: which extraction
       if (typeof tabId === "number") {
         const status = await getStatus(tabId);
-        if (status.state === "running") {
+        if (status.state === "running" && (!message.mpdUrl || status.mpdUrl === message.mpdUrl)) {
           status.segmentCount = done;
           status.segmentTotal = total;
           await setStatus(tabId, status);

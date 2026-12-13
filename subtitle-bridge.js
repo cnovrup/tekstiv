@@ -25,16 +25,38 @@
   // TV2 Play's player shows the episode as a heading ("The Julekalender:
   // 9. december") above a label row whose first item is
   // <span title="Sæson 1, Episode 9">S1:E9</span>. The class names are
-  // generated, so the label is found by its title attribute and the heading
-  // is the element right before the label row.
+  // generated, so labels are found by their title attribute and the heading
+  // is the element right before the label row. Episode lists elsewhere on the
+  // page may use the same labels, so the one sharing the deepest ancestor
+  // with the video (i.e. sitting in the player) wins.
+  function depth(node) {
+    let count = 0;
+    for (let current = node; current; current = current.parentNode) count += 1;
+    return count;
+  }
+
+  function commonAncestorDepth(a, b) {
+    for (let current = a; current; current = current.parentNode) {
+      if (current.contains(b)) return depth(current);
+    }
+    return 0;
+  }
+
   function readTv2PlayerHeading() {
-    const episodeLabel = document.querySelector('span[title^="Sæson"]');
-    const heading = episodeLabel?.parentElement?.previousElementSibling;
-    if (!episodeLabel || !heading) return null;
-    return {
-      heading: heading.textContent.trim(),
-      episodeLabel: episodeLabel.getAttribute("title")
-    };
+    const video = [...document.querySelectorAll("video")]
+      .sort((a, b) => (b.duration || 0) - (a.duration || 0))[0] ?? null;
+    let best = null;
+    let bestDepth = -1;
+    for (const episodeLabel of document.querySelectorAll('span[title^="Sæson"]')) {
+      const heading = episodeLabel.parentElement?.previousElementSibling;
+      if (!heading?.textContent.trim()) continue;
+      const closeness = video ? commonAncestorDepth(episodeLabel, video) : 0;
+      if (closeness > bestDepth) {
+        best = { heading: heading.textContent.trim(), episodeLabel: episodeLabel.getAttribute("title") };
+        bestDepth = closeness;
+      }
+    }
+    return best;
   }
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {

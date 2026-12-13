@@ -105,6 +105,9 @@ function cuesToVtt(cues) {
   return `WEBVTT\n\n${body}${cues.length ? "\n" : ""}`;
 }
 
+// A segment the server refused outright; not worth retrying.
+class SegmentRefusedError extends Error {}
+
 async function extractTv2Subtitles(mpdUrl, language, tabId) {
   debug("fetching MPD", mpdUrl);
   const response = await fetch(mpdUrl, { cache: "no-store" });
@@ -136,9 +139,10 @@ async function extractTv2Subtitles(mpdUrl, language, tabId) {
     const relative = substituteTemplate(track.mediaTemplate, track.representationId, track.times[index]);
     const url = new URL(relative, track.baseUrl).href;
 
-    // Same policy as the DR segment fetcher in background.js: retry transient
-    // failures, skip segments the server says don't exist, and fail the whole
-    // extraction rather than silently leaving a hole in the subtitles.
+    // Retry transient failures (network errors, 408, 429, 5xx) and skip
+    // segments the server says don't exist (404/410). Any other client error,
+    // such as 401/403 from an expired CDN token, fails the whole extraction
+    // rather than silently leaving a hole in the subtitles.
     let lastProblem = "";
     for (let attempt = 1; attempt <= SEGMENT_FETCH_ATTEMPTS; attempt += 1) {
       try {
@@ -148,12 +152,16 @@ async function extractTv2Subtitles(mpdUrl, language, tabId) {
           return;
         }
         const status = segmentResponse.status;
-        if (status >= 400 && status < 500 && status !== 408 && status !== 429) {
+        if (status === 404 || status === 410) {
           warn("segment not available, skipping", { url, status });
           return;
         }
+        if (status >= 400 && status < 500 && status !== 408 && status !== 429) {
+          throw new SegmentRefusedError(`Subtitle segment ${index + 1}/${total} was refused (HTTP ${status}). Try again, or reload the page.`);
+        }
         lastProblem = `HTTP ${status}`;
       } catch (error) {
+        if (error instanceof SegmentRefusedError) throw error;
         lastProblem = error?.message || String(error);
       }
 
@@ -179,7 +187,7 @@ async function extractTv2Subtitles(mpdUrl, language, tabId) {
 
       done += 1;
       if (tabId != null) {
-        chrome.runtime.sendMessage({ target: "background", type: "TV2_PROGRESS", tabId, done, total })
+        chrome.runtime.sendMessage({ target: "background", type: "TV2_PROGRESS", tabId, mpdUrl, done, total })
           .catch(() => {});
       }
     }

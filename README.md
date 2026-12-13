@@ -7,12 +7,15 @@ A Manifest V3 Edge/Chrome extension that extracts subtitles from two Danish stre
 ## Chrome v1.5.0
 
 - **SRT only for now.** The popup offers a single **Download SRT** button. The VTT file is still built; set `SHOW_VTT_DOWNLOAD` in `popup.js` to `true` to show its button again.
-- **Files are named after the episode.** On TV2 Play the name comes from the player's episode heading and its season/episode label (e.g. `The Julekalender - 9. december - S01E09.srt`); on DR TV from the page title (e.g. `Borgen - Sæson 2 – Afsnit 3.srt`). If the heading was not on the page when the file finished, it is looked up again when you download. Without a usable title the URL slug is used.
+- **Files are named after the episode.** On TV2 Play the name comes from the player's episode heading and its season/episode label (e.g. `The Julekalender - 9. december - S01E09.srt`); on DR TV from the page title (e.g. `Borgen - Sæson 2 – Afsnit 3.srt`). If several "Sæson …, Episode …" labels are on the page (e.g. an episode list), the one in the player, next to the video, is used. The name is looked up again when you download, in case the heading was not showing when the file finished. Without a usable title the URL slug is used.
 - **Toolbar badge.** The icon shows a green `✓` once a tab's subtitles are ready and a red `!` when extraction failed.
 - **Try again.** A failed extraction can be rerun from the popup, from the subtitle URL or manifest it already found, without reloading the page.
-- **Dialogue only.** An option next to the download button leaves out sound descriptions (`[musik]`, `(DØR SMÆKKER)`), upper-case speaker labels (`PETER:`) and music-note-only lines. It is applied when downloading, so it can be switched on or off for a file that is already finished. It works by pattern matching, so an upper-case word followed by a colon at the start of a line (e.g. `OK:`) is also treated as a speaker label.
+- **Dialogue only.** An option next to the download button leaves out sound descriptions (`[musik]`, `(DØR SMÆKKER)`), upper-case speaker labels (`PETER:`) and music-note-only lines. It is applied when downloading, so it can be switched on or off for a file that is already finished. It works by pattern matching: a label is upper-case letters followed by a colon, so `KL. 12:00` and `TV2:` are kept, but a short upper-case word such as `OK:` at the start of a line is still treated as a speaker label.
 - The download button and filename only appear once the subtitles are ready.
 - A tab's result is cleared only when a new page loads in it, not when an iframe loads or the site rewrites the URL during playback (which used to make the download button disappear).
+- Moving to another episode (reload, in-page navigation) while an extraction is still running no longer blocks the new episode: the old extraction's result is dropped, and nothing is stored for a tab closed mid-extraction.
+- An extraction interrupted by a service-worker restart is restarted from the subtitle URL or manifest it had found when the popup is opened, instead of waiting for a request TV2 never repeats.
+- A 401/403 partway through no longer passes as the end of the subtitles: DR checks whether the previous segment still loads (if not, access was lost and extraction fails), and TV2 fails instead of skipping the segment. Only 404/410 are skipped on TV2.
 
 ## Chrome v1.4.0
 
@@ -26,7 +29,7 @@ Reloading a page now clears that tab's previous result or error, so a failed ext
 2. Detects Akamai subtitle segment URLs (`drod*.akamaized.net`) matching `segment_<number>.vtt`.
 3. Replaces `/subtitles/Foreign-` with `/subtitles/Foreign_HardOfHearing-` before generating subtitle downloads.
 4. Extracts the base subtitle URL from the adjusted candidate.
-5. Always fetches from `segment_0.vtt`, then `segment_1.vtt`, `segment_2.vtt`, and so on until a 4xx response marks the end. Network errors, 408/429 and 5xx responses are retried up to three times; if a segment still fails, extraction stops with an error rather than producing a truncated file.
+5. Always fetches from `segment_0.vtt`, then `segment_1.vtt`, `segment_2.vtt`, and so on until a 4xx response marks the end. A 404/410 is taken as the end directly; for other 4xx responses (e.g. 403) the previous segment is fetched again, and if that is refused too, access was lost (e.g. an expired token) and extraction fails instead of producing a short file. Network errors, 408/429 and 5xx responses are retried up to three times; if a segment still fails, extraction stops with an error rather than producing a truncated file.
 6. Combines successful segments into one `.vtt` file (dropping cues repeated across segment boundaries), then converts it to `.srt`.
 
 ## TV2 Play (`play.tv2.dk/afspil/`)

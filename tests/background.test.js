@@ -307,6 +307,25 @@ describe("episode file names", () => {
     assert.equal((await env.bg.getStatus(1)).srtFilename, "The Julekalender - 9. december - S01E09.srt");
   });
 
+  test("a player name is not replaced by a page-title name, but is refreshed by a newer player name", async () => {
+    const env = loadBackground();
+    const TV2_PAGE = "https://play.tv2.dk/afspil/test";
+    env.activeTab = { id: 1, url: TV2_PAGE };
+    env.store["status:1"] = {
+      state: "ready", pageUrl: TV2_PAGE, hasFiles: true, candidateUrl: "https://x/single.mpd",
+      srtFilename: "Show - S01E01.srt", nameSource: "player"
+    };
+    env.store["files:1"] = { vtt: "WEBVTT\n", srt: "" };
+
+    env.pageTitle = { title: "Show | TV 2 Play", player: null };
+    await env.bg.triggerDownload("srt");
+    assert.equal(env.downloads.at(-1).filename, "Show - S01E01.srt");
+
+    env.pageTitle = { title: "", player: { heading: "Show", episodeLabel: "Sæson 1, Episode 9" } };
+    await env.bg.triggerDownload("srt");
+    assert.equal(env.downloads.at(-1).filename, "Show - S01E09.srt");
+  });
+
   test("uploaded files keep the uploaded name", async () => {
     const env = loadBackground();
     env.pageTitle = { title: "Borgen | DRTV" };
@@ -400,7 +419,8 @@ describe("dialogue only", () => {
     "00:00:03.000 --> 00:00:04.000\nPETER: Hej med dig.\n(DØR SMÆKKER)",
     "00:00:05.000 --> 00:00:06.000\n- Kommer du?\n- <i>(griner)</i> Ja!",
     "00:00:07.000 --> 00:00:08.000\n♪ ♪",
-    "00:00:09.000 --> 00:00:10.000\n♪ Jeg synger ♪\nKlokken er 10:30"
+    "00:00:09.000 --> 00:00:10.000\n♪ Jeg synger ♪\nKlokken er 10:30",
+    "00:00:11.000 --> 00:00:12.000\nKL. 12:00 i morgen\nTV2: nyheder\n<i>ANNE-MARIE: Hej"
   ].join("\n\n") + "\n";
 
   test("strips sound descriptions, speaker labels and empty cues", () => {
@@ -409,7 +429,8 @@ describe("dialogue only", () => {
     assert.equal(srt, [
       "1\n00:00:03,000 --> 00:00:04,000\nHej med dig.",
       "2\n00:00:05,000 --> 00:00:06,000\n- Kommer du?\n- Ja!",
-      "3\n00:00:09,000 --> 00:00:10,000\n♪ Jeg synger ♪\nKlokken er 10:30"
+      "3\n00:00:09,000 --> 00:00:10,000\n♪ Jeg synger ♪\nKlokken er 10:30",
+      "4\n00:00:11,000 --> 00:00:12,000\nKL. 12:00 i morgen\nTV2: nyheder\n<i>Hej"
     ].join("\n\n") + "\n");
   });
 
@@ -426,5 +447,125 @@ describe("dialogue only", () => {
     await env.bg.triggerDownload("srt");
     assert.doesNotMatch(downloaded(), /PETER|DØR|musik/);
     assert.match(downloaded(), /Hej med dig\./);
+  });
+});
+
+describe("end of DR segments", () => {
+  test("a 404 ends the walk", async () => {
+    const env = loadBackground();
+    stubSegments(env, n => (n < 2 ? 200 : 404));
+    assert.equal((await runDrDownload(env)).state, "ready");
+  });
+
+  test("a 403 ends the walk when the previous segment still loads", async () => {
+    const env = loadBackground();
+    const calls = stubSegments(env, n => (n < 2 ? 200 : 403));
+    const status = await runDrDownload(env);
+    assert.equal(status.state, "ready");
+    assert.equal(calls[1], 2, "segment 1 is fetched again to confirm");
+  });
+
+  test("a 403 after access was lost fails instead of cutting the file short", async () => {
+    const env = loadBackground();
+    // Segment 1 loads once, then the token expires: everything gives 403.
+    stubSegments(env, (n, attempt) => (n === 0 || (n === 1 && attempt === 1) ? 200 : 403));
+    const status = await runDrDownload(env);
+    assert.equal(status.state, "error");
+    assert.match(status.error, /stopped loading partway \(HTTP 403, the previous segment now gives HTTP 403\)/);
+    assert.equal(env.store["files:1"], undefined);
+  });
+});
+
+describe("extractions superseded by a new page", () => {
+  const TV2_A = "https://play.tv2.dk/afspil/episode-a";
+  const TV2_B = "https://play.tv2.dk/afspil/episode-b";
+  const MPD_A = "https://cdn.akamaized.net/a/single.mpd";
+  const MPD_B = "https://cdn.akamaized.net/b/single.mpd";
+  const vttFor = text => `WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n${text}\n`;
+
+  // Episode A's extraction waits until finishA() is called; B's finishes at once.
+  function setUp() {
+    const env = loadBackground();
+    let finishA;
+    const aResult = new Promise(resolve => { finishA = () => resolve({ ok: true, vtt: vttFor("A"), cueCount: 1 }); });
+    env.offscreenReply = async message => (message.mpdUrl === MPD_A ? aResult : { ok: true, vtt: vttFor("B"), cueCount: 1 });
+    return { env, finishA: () => finishA() };
+  }
+
+  const tick = () => new Promise(resolve => setTimeout(resolve, 5));
+
+  test("a reload to another episode starts its own extraction; A's late result is dropped", async () => {
+    const { env, finishA } = setUp();
+    const runA = env.bg.startTv2Extraction(1, TV2_A, MPD_A);
+    await tick();
+
+    await new Promise(resolve => env.listeners["runtime.onMessage"](
+      { type: "PAGE_LOADED" }, { tab: { id: 1, url: TV2_B }, frameId: 0 }, resolve));
+    const statusB = await env.bg.startTv2Extraction(1, TV2_B, MPD_B);
+    assert.equal(statusB.state, "ready");
+    assert.equal(statusB.pageUrl, TV2_B);
+
+    finishA();
+    await runA;
+    const status = await env.bg.getStatus(1);
+    assert.equal(status.pageUrl, TV2_B);
+    assert.match(env.store["files:1"].vtt, /\nB\n/);
+  });
+
+  test("an in-page navigation to another episode does the same", async () => {
+    const { env, finishA } = setUp();
+    const runA = env.bg.startTv2Extraction(1, TV2_A, MPD_A);
+    await tick();
+
+    const statusB = await env.bg.startTv2Extraction(1, TV2_B, MPD_B);
+    assert.equal(statusB.state, "ready");
+    finishA();
+    await runA;
+    assert.equal((await env.bg.getStatus(1)).pageUrl, TV2_B);
+    assert.match(env.store["files:1"].vtt, /\nB\n/);
+  });
+
+  test("nothing is stored for a tab closed mid-extraction", async () => {
+    const { env, finishA } = setUp();
+    const runA = env.bg.startTv2Extraction(1, TV2_A, MPD_A);
+    await tick();
+    env.listeners["tabs.onRemoved"](1);
+    await tick();
+    finishA();
+    await runA;
+    assert.equal(env.store["status:1"], undefined);
+    assert.equal(env.store["files:1"], undefined);
+  });
+
+  test("progress from a superseded TV2 extraction is ignored", async () => {
+    const env = loadBackground();
+    env.store["status:1"] = { state: "running", pageUrl: TV2_B, mpdUrl: MPD_B, segmentCount: 2 };
+    await new Promise(resolve => env.listeners["runtime.onMessage"](
+      { type: "TV2_PROGRESS", tabId: 1, mpdUrl: MPD_A, done: 9, total: 10 }, {}, resolve));
+    assert.equal(env.store["status:1"].segmentCount, 2);
+  });
+});
+
+describe("extraction interrupted by a service-worker restart", () => {
+  test("opening the popup restarts it from the manifest it had found", async () => {
+    const env = loadBackground();
+    const TV2_PAGE = "https://play.tv2.dk/afspil/test";
+    const MPD = "https://cdn.akamaized.net/v/single.mpd";
+    env.activeTab = { id: 1, url: TV2_PAGE };
+    // Left behind by the previous service worker: running, but no run in memory.
+    env.store["status:1"] = { state: "running", pageUrl: TV2_PAGE, candidateUrl: MPD, candidateSource: "tv2-mpd", mpdUrl: MPD };
+    env.offscreenReply = async () => ({ ok: true, vtt: "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHej\n", cueCount: 1 });
+
+    const status = await env.bg.startLooking();
+    assert.equal(status.state, "looking");
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal((await env.bg.getStatus(1)).state, "ready");
+  });
+
+  test("without a found URL it just looks again", async () => {
+    const env = loadBackground();
+    env.store["status:1"] = { state: "found", pageUrl: DR_PAGE };
+    const status = await env.bg.startLooking();
+    assert.equal(status.state, "looking");
   });
 });

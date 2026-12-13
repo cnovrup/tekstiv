@@ -35,3 +35,12 @@ test("reports no player heading when the overlay is absent", async () => {
   const reply = await ask({ type: "GET_PAGE_TITLE" });
   assert.equal(reply.player, null);
 });
+
+test("prefers the label in the player over one in an episode list", async () => {
+  const rail = `<section><div><div>Andet afsnit: 1. december</div><div><span title="Sæson 1, Episode 1">S1:E1</span></div></div></section>`;
+  const player = `<div id="player"><video></video>${TV2_HEADING}</div>`;
+  const ask = loadBridge(rail + player);
+  const reply = await ask({ type: "GET_PAGE_TITLE" });
+  assert.equal(reply.player.episodeLabel, "Sæson 1, Episode 9");
+  assert.equal(reply.player.heading, "The Julekalender: 9. december");
+});

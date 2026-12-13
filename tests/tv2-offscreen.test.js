@@ -62,7 +62,7 @@ describe("TV2 offscreen extractor", () => {
     assert.ok(maxInFlight() > 1, "segments should be fetched in parallel");
     assert.ok(maxInFlight() <= 4, "concurrency should be capped");
     assert.equal(progress.length, SEGMENT_COUNT);
-    assert.deepEqual(JSON.parse(JSON.stringify(progress.at(-1))), { target: "background", type: "TV2_PROGRESS", tabId: 7, done: SEGMENT_COUNT, total: SEGMENT_COUNT });
+    assert.deepEqual(JSON.parse(JSON.stringify(progress.at(-1))), { target: "background", type: "TV2_PROGRESS", tabId: 7, mpdUrl: MPD_URL, done: SEGMENT_COUNT, total: SEGMENT_COUNT });
   });
 
   test("retries transient failures", async () => {
@@ -79,6 +79,12 @@ describe("TV2 offscreen extractor", () => {
     const result = await win.extractTv2Subtitles(MPD_URL, "da", null);
     assert.equal(result.cueCount, SEGMENT_COUNT - 1);
     assert.doesNotMatch(result.vtt, /Cue 4\n/);
+  });
+
+  test("fails at once when a segment is refused (e.g. an expired token)", async () => {
+    const { win, calls } = setUpOffscreen(index => (index === 6 ? 403 : 200));
+    await assert.rejects(win.extractTv2Subtitles(MPD_URL, "da", null), /segment 7\/12 was refused \(HTTP 403\)/);
+    assert.equal(calls[6], 1);
   });
 
   test("fails rather than leaving a gap when a segment keeps failing", async () => {
