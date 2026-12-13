@@ -20,7 +20,7 @@ Testing in Safari is still pending.
 The popup updates when subtitles are found. Once the combined subtitles are ready, it shows the output names plus **Download VTT** and **Download SRT** buttons.
 
 ## Injecting a custom subtitle file
-The native feature to inject subtitles is still being tested and might not be fully functional. For more reliable subtitle injection, refer to the external plugin (Substital)[https://chromewebstore.google.com/detail/substital-add-subtitles-t/kkkbiiikppgjdiebcabomlbidfodipjg]
+The native feature to inject subtitles is still being tested and might not be fully functional. For more reliable subtitle injection, refer to the external plugin [Substital](https://chromewebstore.google.com/detail/substital-add-subtitles-t/kkkbiiikppgjdiebcabomlbidfodipjg)
 
 ### Native subtitle injection
 The popup also accepts an uploaded `.vtt`/`.srt` file ("Use subtitle file").
