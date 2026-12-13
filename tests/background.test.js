@@ -233,3 +233,146 @@ describe("subtitle format conversion", () => {
     assert.deepEqual(plain(cues), [{ start: 3601.5, end: 3603, text: "A\nB" }]);
   });
 });
+
+describe("episode file names", () => {
+  test("cleans DR and TV2 page titles into file names", () => {
+    const { bg } = loadBackground();
+    assert.equal(
+      bg.cleanEpisodeTitle("Dragehjerter - dating i nye roller: Sæson 1 – Jeg elsker den energi, hun har | DRTV"),
+      "Dragehjerter - dating i nye roller - Sæson 1 – Jeg elsker den energi, hun har"
+    );
+    assert.equal(bg.cleanEpisodeTitle("DRTV - Borgen: Afsnit 3"), "Borgen - Afsnit 3");
+    assert.equal(bg.cleanEpisodeTitle("Badehotellet | TV 2 Play"), "Badehotellet");
+    assert.equal(bg.cleanEpisodeTitle('What? "Now" / here*'), "What Now here");
+    assert.equal(bg.cleanEpisodeTitle("...Hidden."), "Hidden");
+  });
+
+  test("ignores empty and front-page titles", () => {
+    const { bg } = loadBackground();
+    assert.equal(bg.cleanEpisodeTitle(""), null);
+    assert.equal(bg.cleanEpisodeTitle("DRTV - Stream TV online her | DRTV"), null);
+    assert.equal(bg.cleanEpisodeTitle("TV 2 Play - Serier, nyheder og underholdning"), null);
+    assert.equal(bg.cleanEpisodeTitle("TV 2 Play"), null);
+  });
+
+  test("a finished DR download is named after the episode", async () => {
+    const env = loadBackground();
+    env.pageTitle = { title: "Borgen: Sæson 2 – Afsnit 3 | DRTV", ogTitle: "" };
+    stubSegments(env, n => (n < 2 ? 200 : 404));
+    const status = await runDrDownload(env);
+    assert.equal(status.srtFilename, "Borgen - Sæson 2 – Afsnit 3.srt");
+    assert.equal(status.filename, "Borgen - Sæson 2 – Afsnit 3.vtt");
+  });
+
+  test("falls back to the URL slug when the page cannot be asked", async () => {
+    const env = loadBackground();
+    stubSegments(env, n => (n < 2 ? 200 : 404));
+    const status = await runDrDownload(env);
+    assert.equal(status.srtFilename, "test_123.srt");
+  });
+});
+
+describe("toolbar badge", () => {
+  test("SRT when ready, ! on a failed extraction, cleared on a new page", async () => {
+    const env = loadBackground();
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+    stubSegments(env, n => (n < 2 ? 200 : 404));
+    await runDrDownload(env);
+    await flush();
+    assert.deepEqual(plain(env.badges[1]), { text: "SRT", color: "#137333" });
+
+    await env.bg.setStatus(1, { state: "error", candidateUrl: "https://x", error: "HTTP 500" });
+    await flush();
+    assert.deepEqual(plain(env.badges[1]), { text: "!", color: "#b3261e" });
+
+    await new Promise(resolve => env.listeners["runtime.onMessage"](
+      { type: "PAGE_LOADED" }, { tab: { id: 1, url: DR_PAGE }, frameId: 0 }, resolve));
+    await flush();
+    assert.equal(env.badges[1].text, "");
+  });
+
+  test("no badge for the 'not a supported page' message", async () => {
+    const env = loadBackground();
+    env.activeTab = { id: 1, url: "https://example.com/" };
+    await env.bg.startLooking();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(env.badges[1].text, "");
+  });
+});
+
+describe("retrying a failed extraction", () => {
+  test("re-runs a failed DR download from the captured segment URL", async () => {
+    const env = loadBackground();
+    let failing = true;
+    stubSegments(env, n => (failing && n === 1 ? 500 : n < 2 ? 200 : 404));
+    await env.bg.startDownloadFromSubtitleUrl(1, DR_PAGE, `${SEGMENT_PREFIX}5.vtt`, "webRequest");
+    assert.equal((await env.bg.getStatus(1)).state, "error");
+
+    failing = false;
+    const immediate = await env.bg.retryExtraction();
+    assert.equal(immediate.state, "looking");
+    for (let i = 0; i < 20 && (await env.bg.getStatus(1)).state !== "ready"; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.equal((await env.bg.getStatus(1)).state, "ready");
+    assert.ok(env.store["files:1"].srt.includes("Farvel"));
+  });
+
+  test("re-runs a failed TV2 extraction from the captured manifest", async () => {
+    const env = loadBackground();
+    const TV2_PAGE = "https://play.tv2.dk/afspil/test";
+    const MPD = "https://cdn.akamaized.net/v/single.mpd";
+    env.activeTab = { id: 1, url: TV2_PAGE };
+    env.offscreenReply = async () => ({ ok: false, error: "HTTP 503" });
+    await env.bg.startTv2Extraction(1, TV2_PAGE, MPD);
+    assert.equal((await env.bg.getStatus(1)).state, "error");
+
+    env.offscreenReply = async () => ({ ok: true, vtt: "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHej\n", cueCount: 1 });
+    await env.bg.retryExtraction();
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal((await env.bg.getStatus(1)).state, "ready");
+  });
+
+  test("does nothing for errors without a captured URL", async () => {
+    const env = loadBackground();
+    env.store["status:1"] = { state: "error", pageUrl: DR_PAGE, error: "x" };
+    const status = await env.bg.retryExtraction();
+    assert.equal(status.state, "error");
+  });
+});
+
+describe("dialogue only", () => {
+  const VTT = [
+    "WEBVTT",
+    "00:00:01.000 --> 00:00:02.000\n[dramatisk musik]",
+    "00:00:03.000 --> 00:00:04.000\nPETER: Hej med dig.\n(DØR SMÆKKER)",
+    "00:00:05.000 --> 00:00:06.000\n- Kommer du?\n- <i>(griner)</i> Ja!",
+    "00:00:07.000 --> 00:00:08.000\n♪ ♪",
+    "00:00:09.000 --> 00:00:10.000\n♪ Jeg synger ♪\nKlokken er 10:30"
+  ].join("\n\n") + "\n";
+
+  test("strips sound descriptions, speaker labels and empty cues", () => {
+    const { bg } = loadBackground();
+    const srt = bg.convertVttToSrt(bg.removeSoundDescriptions(VTT));
+    assert.equal(srt, [
+      "1\n00:00:03,000 --> 00:00:04,000\nHej med dig.",
+      "2\n00:00:05,000 --> 00:00:06,000\n- Kommer du?\n- Ja!",
+      "3\n00:00:09,000 --> 00:00:10,000\n♪ Jeg synger ♪\nKlokken er 10:30"
+    ].join("\n\n") + "\n");
+  });
+
+  test("applies to downloads only when the setting is on", async () => {
+    const env = loadBackground();
+    env.store["status:1"] = { state: "ready", pageUrl: DR_PAGE, hasFiles: true, srtFilename: "x.srt" };
+    env.store["files:1"] = { vtt: VTT, srt: env.bg.convertVttToSrt(VTT) };
+    const downloaded = () => decodeURIComponent(env.downloads.at(-1).url.split(",").slice(1).join(","));
+
+    await env.bg.triggerDownload("srt");
+    assert.match(downloaded(), /PETER: Hej/);
+
+    env.local.dialogueOnly = true;
+    await env.bg.triggerDownload("srt");
+    assert.doesNotMatch(downloaded(), /PETER|DØR|musik/);
+    assert.match(downloaded(), /Hej med dig\./);
+  });
+});

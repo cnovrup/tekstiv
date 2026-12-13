@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Tekstiv – DR TV & TV2 Play subtitles",
-  "version": "1.4.0",
-  "description": "Extracts subtitles from DR TV (stitched .vtt segments) and TV2 Play (MPEG-DASH single.mpd / TTML) and offers VTT and SRT downloads.",
+  "version": "1.5.0",
+  "description": "Extracts subtitles from DR TV (stitched .vtt segments) and TV2 Play (MPEG-DASH single.mpd / TTML) and offers SRT downloads named after the episode.",
   "permissions": [
     "webRequest",
     "downloads",

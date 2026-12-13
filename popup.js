@@ -2,6 +2,9 @@ const statusEl = document.getElementById("status");
 const actionsEl = document.getElementById("actions");
 const downloadVttButton = document.getElementById("download-vtt");
 const downloadSrtButton = document.getElementById("download-srt");
+const retryButton = document.getElementById("retry");
+const dialogueOnlyRow = document.getElementById("dialogue-only-row");
+const dialogueOnlyBox = document.getElementById("dialogue-only");
 const uploadBtn = document.getElementById("upload-btn");
 const injectFile = document.getElementById("inject-file");
 const uploadHint = document.getElementById("upload-hint");
@@ -49,6 +52,9 @@ function isDownloadable(status) {
 function render(status) {
   debug("render", status);
   actionsEl.hidden = true;
+  dialogueOnlyRow.hidden = true;
+  retryButton.hidden = true;
+  retryButton.disabled = false;
   downloadVttButton.disabled = false;
   downloadSrtButton.disabled = false;
   downloadVttButton.textContent = "Download VTT";
@@ -110,15 +116,16 @@ function render(status) {
   }
 
   if (status.state === "error") {
-    // Errors after a capture attempt stick until the page reloads (which
-    // clears the tab's status), so tell the user how to retry.
-    const retryHint = status.candidateUrl ? " Reload the page to try again." : "";
+    // Errors after a capture attempt stick until retried or the page reloads.
+    // Those have a candidate URL that the background can fetch again.
+    const canRetry = Boolean(status.candidateUrl);
     statusEl.innerHTML = renderPanel({
       tone: "error",
       title: "Could not make subtitle file",
-      subtitle: (status.error || "Something went wrong.") + retryHint,
+      subtitle: (status.error || "Something went wrong.") + (canRetry ? " Try again, or reload the page." : ""),
       status
     });
+    retryButton.hidden = !canRetry;
     return;
   }
 
@@ -171,6 +178,7 @@ function renderMeta(status) {
 function showDownloadButtons(status) {
   if (!isDownloadable(status)) return;
   actionsEl.hidden = false;
+  dialogueOnlyRow.hidden = false;
 
   if (status.lastDownloadedFormat === "vtt") {
     downloadVttButton.textContent = "VTT again";
@@ -202,6 +210,8 @@ async function refresh() {
 
 async function init() {
   debug("popup opened");
+  const stored = await chrome.storage.local.get("dialogueOnly");
+  dialogueOnlyBox.checked = stored.dialogueOnly === true;
   render(await sendMessage({ type: "START_LOOKING" }));
   pollTimer = setInterval(refresh, 700);
 }
@@ -218,6 +228,18 @@ downloadSrtButton.addEventListener("click", async () => {
   downloadSrtButton.disabled = true;
   statusEl.textContent = "Starting SRT download...";
   render(await sendMessage({ type: "DOWNLOAD_READY_FILE", format: "srt" }));
+});
+
+retryButton.addEventListener("click", async () => {
+  debug("retry button clicked");
+  retryButton.disabled = true;
+  render(await sendMessage({ type: "RETRY_EXTRACTION" }));
+});
+
+// Read by the background when a download is requested, so it applies to
+// files that are already finished too.
+dialogueOnlyBox.addEventListener("change", () => {
+  chrome.storage.local.set({ dialogueOnly: dialogueOnlyBox.checked });
 });
 
 uploadBtn.addEventListener("click", () => injectFile.click());

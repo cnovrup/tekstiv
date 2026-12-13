@@ -33,6 +33,16 @@
       return true;
     }
 
+    // Background asks for the page title to name the subtitle files after the
+    // episode. It sends this to the top frame only.
+    if (message?.type === "GET_PAGE_TITLE") {
+      sendResponse({
+        title: document.title,
+        ogTitle: document.querySelector('meta[property="og:title"]')?.content || ""
+      });
+      return true;
+    }
+
     if (message?.type !== "INJECT_TRACK") return false;
 
     debug("injecting subtitle track from uploaded file", { label: message.label });

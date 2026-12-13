@@ -15,12 +15,18 @@ function loadBackground() {
   const store = {};
   const listeners = {};
   const downloads = [];
+  const badges = {};
+  const local = {};
   const listener = name => ({ addListener: fn => { listeners[name] = fn; } });
 
   const env = {
     store,
     listeners,
     downloads,
+    badges,
+    local,
+    // What the page reports for GET_PAGE_TITLE; null = no content script.
+    pageTitle: null,
     activeTab: { id: 1, url: "https://www.dr.dk/drtv/episode/test_123" },
     fetch: async () => { throw new Error("fetch not stubbed"); },
     offscreenReply: async () => ({ ok: false, error: "offscreen not stubbed" })
@@ -38,13 +44,25 @@ function loadBackground() {
           async set(items) { Object.assign(store, structuredClone(items)); },
           async get(key) { return key in store ? { [key]: structuredClone(store[key]) } : {}; },
           async remove(keys) { for (const key of [].concat(keys)) delete store[key]; }
+        },
+        local: {
+          async set(items) { Object.assign(local, structuredClone(items)); },
+          async get(key) { return key in local ? { [key]: local[key] } : {}; }
         }
+      },
+      action: {
+        async setBadgeText({ tabId, text }) { badges[tabId] = { ...badges[tabId], text }; },
+        async setBadgeBackgroundColor({ tabId, color }) { badges[tabId] = { ...badges[tabId], color }; }
       },
       tabs: {
         onRemoved: listener("tabs.onRemoved"),
         async query() { return [env.activeTab]; },
         async get() { return env.activeTab; },
-        async sendMessage() {}
+        async sendMessage(_tabId, message) {
+          if (message.type !== "GET_PAGE_TITLE") return undefined;
+          if (!env.pageTitle) throw new Error("Could not establish connection.");
+          return env.pageTitle;
+        }
       },
       webRequest: { onBeforeRequest: { addListener() {} } },
       runtime: {

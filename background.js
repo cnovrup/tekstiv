@@ -35,6 +35,7 @@ function statusKey(tabId) {
 
 async function setStatus(tabId, status) {
   await chrome.storage.session.set({ [statusKey(tabId)]: status });
+  updateBadge(tabId, status);
   debug("status updated", {
     tabId,
     state: status.state,
@@ -72,6 +73,30 @@ async function getFiles(tabId) {
 
 async function clearTabState(tabId) {
   await chrome.storage.session.remove([statusKey(tabId), filesKey(tabId)]);
+  updateBadge(tabId, null);
+}
+
+// The toolbar icon shows a green "SRT" badge once a tab's file is ready and a
+// red "!" when an extraction failed, so the popup needn't be opened to check.
+const BADGE_COLORS = { ready: "#137333", error: "#b3261e" };
+
+function badgeFor(status) {
+  if (["ready", "downloaded"].includes(status?.state) && status.hasFiles) {
+    return { text: "SRT", color: BADGE_COLORS.ready };
+  }
+  // Only failed extractions; "not a supported page" errors have no candidate.
+  if (status?.state === "error" && status.candidateUrl) {
+    return { text: "!", color: BADGE_COLORS.error };
+  }
+  return { text: "" };
+}
+
+function updateBadge(tabId, status) {
+  const badge = badgeFor(status);
+  // The tab may already be gone; a failed badge update is harmless.
+  const ignore = error => debug("badge update failed", error?.message || error);
+  chrome.action.setBadgeText({ tabId, text: badge.text }).catch(ignore);
+  if (badge.color) chrome.action.setBadgeBackgroundColor({ tabId, color: badge.color }).catch(ignore);
 }
 
 function textToDataUrl(text, mimeType) {
@@ -159,6 +184,52 @@ function makeFileName(pageUrl, extension = "vtt") {
   } catch {
     return `drtv-subtitles.${extension}`;
   }
+}
+
+// Site names the players put around the episode title in document.title /
+// og:title, e.g. "Borgen: Sæson 2 – Afsnit 3 | DRTV" or "DRTV - Borgen".
+const SITE_NAME_RE = "(?:DR ?TV|TV ?2 Play)";
+const SITE_SUFFIX_RE = new RegExp(`\\s*[|–—-]\\s*${SITE_NAME_RE}\\s*$`, "i");
+const SITE_PREFIX_RE = new RegExp(`^\\s*${SITE_NAME_RE}\\s*[|–—-]\\s*`, "i");
+// Titles the sites show on their front pages ("DRTV - Stream TV online her",
+// "TV 2 Play - Serier, nyheder og underholdning"), i.e. not an episode name.
+const GENERIC_TITLE_RE = new RegExp(`^(?:${SITE_NAME_RE}|Stream TV online.*|Serier, nyheder og underholdning)$`, "i");
+const FILE_NAME_MAX_LENGTH = 120;
+
+// Turns a page title into a safe file name stem, or null when the title is
+// empty or just the site's own name (e.g. the page has not set it yet).
+function cleanEpisodeTitle(title) {
+  let text = String(title || "").replace(/\s+/g, " ").trim();
+  text = text.replace(SITE_SUFFIX_RE, "").replace(SITE_PREFIX_RE, "").trim();
+  if (!text || GENERIC_TITLE_RE.test(text)) return null;
+
+  text = text
+    .replace(/\s*:\s*/g, " - ")                // "Serie: Sæson 1" -> "Serie - Sæson 1"
+    .replace(/[<>"/\\|?*\u0000-\u001f]/g, "") // characters not allowed in file names
+    .replace(/\s+/g, " ")
+    .slice(0, FILE_NAME_MAX_LENGTH)
+    .replace(/^[\s.]+|[\s.]+$/g, "");         // no leading/trailing dots or spaces
+  return text || null;
+}
+
+// Asks the page (subtitle-bridge.js in the top frame) for its title, so the
+// files can be named after the episode instead of the URL slug. Resolves to
+// null when the page cannot be asked or has no usable title.
+async function getEpisodeTitle(tabId) {
+  try {
+    const reply = await chrome.tabs.sendMessage(tabId, { type: "GET_PAGE_TITLE" }, { frameId: 0 });
+    return cleanEpisodeTitle(reply?.title) || cleanEpisodeTitle(reply?.ogTitle);
+  } catch (error) {
+    debug("could not read page title", error?.message || error);
+    return null;
+  }
+}
+
+async function nameFilesAfterEpisode(tabId, status) {
+  const title = await getEpisodeTitle(tabId);
+  if (!title) return;
+  status.filename = `${title}.vtt`;
+  status.srtFilename = `${title}.srt`;
 }
 
 const SEGMENT_FETCH_ATTEMPTS = 3;
@@ -311,6 +382,50 @@ function parseVttCueBlocks(vttText) {
   flushBlock();
 
   return cues;
+}
+
+// Hard-of-hearing subtitles describe sounds ("[musik]", "(DØR SMÆKKER)") and
+// name speakers ("PETER: Hej"). removeSoundDescriptions keeps only the spoken
+// lines: it drops bracketed/parenthesised text, upper-case speaker labels and
+// lines of only music notes, then removes cues left without text.
+const SOUND_DESCRIPTION_RE = /\[[^\]]*\]|\([^)]*\)/g;
+const SPEAKER_LABEL_RE = /^((?:<[^>]+>)*\s*-?\s*)[A-ZÆØÅÄÖÜ][A-ZÆØÅÄÖÜ0-9 .'-]*[A-ZÆØÅÄÖÜ0-9.]:\s*/;
+
+function cueLineText(line) {
+  return line.replace(/<[^>]+>/g, "").replace(/^\s*-\s*/, "").trim();
+}
+
+function removeSoundDescriptionsFromLine(line) {
+  const cleaned = line
+    .replace(SOUND_DESCRIPTION_RE, "")
+    .replace(SPEAKER_LABEL_RE, "$1")
+    .replace(/<(\w+)[^>]*>\s*<\/\1>/g, "") // tags left empty, e.g. "<i></i>"
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  const text = cueLineText(cleaned);
+  if (!text || /^[♪♫\s]+$/.test(text)) return null;
+  return cleaned;
+}
+
+function removeSoundDescriptions(vttText) {
+  return vttText
+    .replace(/\r\n?/g, "\n")
+    .split(/\n{2,}/)
+    .map(block => {
+      const lines = block.split("\n");
+      const timingIndex = lines.findIndex(line => parseVttTimingLine(line));
+      if (timingIndex === -1) return block;
+      const textLines = lines.slice(timingIndex + 1).map(removeSoundDescriptionsFromLine).filter(line => line !== null);
+      if (!textLines.length) return null;
+      return [...lines.slice(0, timingIndex + 1), ...textLines].join("\n");
+    })
+    .filter(block => block !== null && block.trim() !== "")
+    .join("\n\n") + "\n";
+}
+
+async function getDialogueOnlySetting() {
+  const stored = await chrome.storage.local.get("dialogueOnly");
+  return stored.dialogueOnly === true;
 }
 
 function convertVttToSrt(vttText) {
@@ -489,6 +604,7 @@ async function downloadSequentialSegments({
     const finalVtt = parts.join("\n\n") + "\n";
     const finalSrt = convertVttToSrt(finalVtt);
     await setFiles(tabId, finalVtt, finalSrt);
+    await nameFilesAfterEpisode(tabId, status);
     status.state = "ready";
     status.finishedAt = new Date().toISOString();
     status.hasFiles = true;
@@ -687,6 +803,7 @@ async function startTv2Extraction(tabId, pageUrl, mpdUrl) {
     const finalSrt = convertVttToSrt(finalVtt);
 
     await setFiles(tabId, finalVtt, finalSrt);
+    await nameFilesAfterEpisode(tabId, status);
     status.state = "ready";
     status.finishedAt = new Date().toISOString();
     status.segmentCount = result.cueCount || 0;
@@ -726,6 +843,39 @@ async function routeCandidateUrl(tabId, pageUrl, url, source) {
   return getStatus(tabId);
 }
 
+// Re-runs a failed extraction from the subtitle URL / manifest it found,
+// without reloading the page. Responds at once with a "looking" status; the
+// popup's polling shows the progress from there.
+async function retryExtraction() {
+  const tab = await getActiveTab();
+  if (typeof tab?.id !== "number") return { state: "error", error: "No active tab found." };
+
+  const status = await getStatus(tab.id);
+  const canRetry = status.state === "error" && status.candidateUrl &&
+    isSamePage(status.pageUrl, tab.url) && !activeDownloadsByTab.get(tab.id);
+  if (!canRetry) {
+    debug("nothing to retry", status);
+    return status;
+  }
+
+  debug("retrying extraction", { tabId: tab.id, candidateUrl: status.candidateUrl });
+  const lookingStatus = {
+    state: "looking",
+    startedAt: new Date().toISOString(),
+    pageUrl: tab.url,
+    filename: status.filename,
+    srtFilename: status.srtFilename,
+    hasFiles: false,
+    error: null
+  };
+  await clearTabState(tab.id);
+  await setStatus(tab.id, lookingStatus);
+
+  routeCandidateUrl(tab.id, tab.url, status.candidateUrl, status.candidateSource || "retry")
+    .catch(error => warn("retry failed", error));
+  return lookingStatus;
+}
+
 async function triggerDownload(format = "vtt") {
   const tab = await getActiveTab();
   const isSrt = format === "srt";
@@ -738,7 +888,11 @@ async function triggerDownload(format = "vtt") {
 
   const status = await getStatus(tab.id);
   const files = status.hasFiles ? await getFiles(tab.id) : null;
-  const text = isSrt ? files?.srt : files?.vtt;
+  let text = isSrt ? files?.srt : files?.vtt;
+  if (typeof files?.vtt === "string" && await getDialogueOnlySetting()) {
+    const dialogueVtt = removeSoundDescriptions(files.vtt);
+    text = isSrt ? convertVttToSrt(dialogueVtt) : dialogueVtt;
+  }
   const filename = isSrt
     ? status.srtFilename || makeFileName(status.pageUrl, "srt")
     : status.filename || makeFileName(status.pageUrl);
@@ -886,6 +1040,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
       sendResponse(await getStatus(tab.id));
+      return;
+    }
+
+    if (message?.type === "RETRY_EXTRACTION") {
+      sendResponse(await retryExtraction());
       return;
     }
 

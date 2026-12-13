@@ -90,6 +90,16 @@
       flex: 1;
       margin-top: 0;
     }
+    .option {
+      display: flex;
+      gap: 8px;
+      align-items: flex-start;
+      margin-top: 10px;
+      cursor: pointer;
+    }
+    .option input {
+      margin: 2px 0 0;
+    }
     .secondary {
       background: #f1f3f4;
       color: #111;
@@ -164,13 +174,18 @@
       <button id="download-vtt" hidden>Download VTT</button>
       <button id="download-srt">Download SRT</button>
     </div>
+    <label id="dialogue-only-row" class="option" hidden>
+      <input type="checkbox" id="dialogue-only">
+      <span>Dialogue only <span class="muted">— leave out sound descriptions and speaker names</span></span>
+    </label>
+    <button id="retry" class="secondary" type="button" hidden>Try again</button>
   </div>
   <div class="divider">or</div>
   <div class="card">
     <div class="upload-row">
       <div>
-        <div class="status-title">Use subtitle file</div>
-        <div class="muted" id="upload-hint">Upload a .vtt or .srt file — on TV2 Play this replaces the player's own captions live</div>
+        <div class="status-title">Use custom subtitles</div>
+        <div class="muted" id="upload-hint"></div>
       </div>
       <button id="upload-btn" class="secondary upload-btn-inline" type="button">Choose…</button>
     </div>

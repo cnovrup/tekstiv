@@ -2,7 +2,17 @@
 
 *Sounds like* Tekst-TV *— subtitles for DR TV and TV2 Play.*
 
-A Manifest V3 Edge/Chrome extension that extracts subtitles from two Danish streaming services and offers `.vtt` and `.srt` downloads.
+A Manifest V3 Edge/Chrome extension that extracts subtitles from two Danish streaming services and offers `.srt` downloads.
+
+## Chrome v1.5.0
+
+- **SRT only for now.** The popup offers a single **Download SRT** button. The VTT file is still built; set `SHOW_VTT_DOWNLOAD` in `popup.js` to `true` to show its button again.
+- **Files are named after the episode**, from the page title (e.g. `Borgen - Sæson 2 – Afsnit 3.srt`), falling back to the URL slug when the page has no usable title.
+- **Toolbar badge.** The icon shows a green `SRT` once a tab's subtitles are ready and a red `!` when extraction failed.
+- **Try again.** A failed extraction can be rerun from the popup, from the subtitle URL or manifest it already found, without reloading the page.
+- **Dialogue only.** An option next to the download button leaves out sound descriptions (`[musik]`, `(DØR SMÆKKER)`), upper-case speaker labels (`PETER:`) and music-note-only lines. It is applied when downloading, so it can be switched on or off for a file that is already finished. It works by pattern matching, so an upper-case word followed by a colon at the start of a line (e.g. `OK:`) is also treated as a speaker label.
+- The download button and filename only appear once the subtitles are ready.
+- A tab's result is cleared only when a new page loads in it, not when an iframe loads or the site rewrites the URL during playback (which used to make the download button disappear).
 
 ## Chrome v1.4.0
 
@@ -27,11 +37,11 @@ Reloading a page now clears that tab's previous result or error, so a failed ext
 4. The offscreen document parses the DASH manifest, downloads the STPP/TTML subtitle segments, extracts the embedded TTML, and builds a combined `.vtt`.
 5. The service worker converts that VTT into `.srt`.
 
-Both paths then show that subtitles were found, the output file names, and VTT/SRT download buttons in the popup, and open a browser download prompt for the selected file.
+Both paths then show that subtitles were found, the output file name and a **Download SRT** button in the popup, and open a browser download prompt for the file. The file is named after the episode, using the page title that `subtitle-bridge.js` reports from the top frame.
 
 ## Injecting a custom subtitle file
 
-The popup also accepts an uploaded `.vtt`/`.srt` file ("Use subtitle file").
+The popup also accepts an uploaded `.vtt`/`.srt` file ("Use custom subtitles").
 
 - On **DR TV**, the uploaded file is added as a native `<track>` on the page's `<video>` element (see `subtitle-bridge.js`'s `INJECT_TRACK` handler) and set to `showing`.
 - On **TV2 Play**, uploading instead replaces the subtitles at the network layer (`tv2-subtitle-injector.js`, a MAIN-world content script), so the player's *own* TTML renderer displays the uploaded text instead of the original captions rather than layering a second track on top:
@@ -53,7 +63,7 @@ npm install
 npm test
 ```
 
-`tests/` covers DR segment stitching and retries, status/file storage, SRT/VTT conversion, the TV2 offscreen extractor and the TV2 subtitle injector (using synthetic fragmented-MP4 TTML segments). `extract_dash_subtitles.py` is the standalone Python script the TV2 extractor was ported from; the extension does not use it.
+`tests/` covers DR segment stitching and retries, status/file storage, retrying failed extractions, episode file names, the toolbar badge, SRT/VTT conversion and the dialogue-only filter, the popup's button visibility, the TV2 offscreen extractor and the TV2 subtitle injector (using synthetic fragmented-MP4 TTML segments). `extract_dash_subtitles.py` is the standalone Python script the TV2 extractor was ported from; the extension does not use it.
 
 ## Install locally
 
@@ -65,7 +75,7 @@ npm test
 6. Click the extension icon.
 7. Start or seek playback and wait for the subtitle/manifest request to appear.
 
-The popup updates when subtitles are found. If extraction fails, reload the page to try again. Once the combined subtitles are ready, it shows the output names plus **Download VTT** and **Download SRT** buttons.
+The popup updates when subtitles are found, and the toolbar icon shows a green `SRT` badge once they are ready. If extraction fails, click **Try again** in the popup (or reload the page). Once the combined subtitles are ready, the popup shows the file name, a **Download SRT** button and the **Dialogue only** option.
 
 ## Change the matched subtitle URL
 

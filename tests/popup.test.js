@@ -15,8 +15,13 @@ function loadPopup(initialStatus = { state: "looking" }) {
   const win = dom.window;
   win.console = { log() {}, warn() {} };
   win.setInterval = () => 0; // no status polling in tests
-  win.chrome = { runtime: { sendMessage: (_message, reply) => reply(initialStatus) } };
+  const sent = [];
+  win.chrome = {
+    runtime: { sendMessage: (message, reply) => { sent.push(message); reply(initialStatus); } },
+    storage: { local: { get: async () => ({}), set: async () => {} } }
+  };
   win.eval(read("popup.js"));
+  win.sent = sent;
   return win;
 }
 
@@ -78,6 +83,28 @@ describe("popup download buttons", () => {
     assert.equal(doc.getElementById("download-vtt").hidden, true);
     assert.equal(doc.getElementById("download-srt").hidden, false);
     assert.doesNotMatch(doc.getElementById("status").textContent, /ep\.vtt/);
+  });
+
+  test("dialogue-only option shows with the download button", () => {
+    const win = loadPopup();
+    const row = win.document.getElementById("dialogue-only-row");
+    win.render({ state: "running" });
+    assert.equal(row.hidden, true);
+    win.render({ state: "ready", hasFiles: true });
+    assert.equal(row.hidden, false);
+  });
+
+  test("Try again is offered only for failed extractions", () => {
+    const win = loadPopup();
+    const retry = win.document.getElementById("retry");
+    win.render({ state: "error", error: "Open a DR TV episode" });
+    assert.equal(retry.hidden, true);
+    win.render({ state: "error", error: "HTTP 500", candidateUrl: "https://x/single.mpd" });
+    assert.equal(retry.hidden, false);
+    retry.click();
+    assert.equal(win.sent.at(-1).type, "RETRY_EXTRACTION");
+    win.render({ state: "ready", hasFiles: true });
+    assert.equal(retry.hidden, true);
   });
 
   test("the hidden attribute actually hides the button row", () => {
