@@ -22,6 +22,21 @@
     });
   }
 
+  // TV2 Play's player shows the episode as a heading ("The Julekalender:
+  // 9. december") above a label row whose first item is
+  // <span title="Sæson 1, Episode 9">S1:E9</span>. The class names are
+  // generated, so the label is found by its title attribute and the heading
+  // is the element right before the label row.
+  function readTv2PlayerHeading() {
+    const episodeLabel = document.querySelector('span[title^="Sæson"]');
+    const heading = episodeLabel?.parentElement?.previousElementSibling;
+    if (!episodeLabel || !heading) return null;
+    return {
+      heading: heading.textContent.trim(),
+      episodeLabel: episodeLabel.getAttribute("title")
+    };
+  }
+
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.type === "TV2_INJECT_SUBTITLES") {
       debug("forwarding custom cues to TV2 subtitle injector", {
@@ -38,7 +53,8 @@
     if (message?.type === "GET_PAGE_TITLE") {
       sendResponse({
         title: document.title,
-        ogTitle: document.querySelector('meta[property="og:title"]')?.content || ""
+        ogTitle: document.querySelector('meta[property="og:title"]')?.content || "",
+        player: readTv2PlayerHeading()
       });
       return true;
     }

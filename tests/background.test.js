@@ -264,6 +264,58 @@ describe("episode file names", () => {
     assert.equal(status.filename, "Borgen - Sæson 2 – Afsnit 3.vtt");
   });
 
+  test("TV2 files are named from the player heading with a season/episode code", () => {
+    const { bg } = loadBackground();
+    const name = player => bg.tv2PlayerEpisodeName(player);
+    assert.equal(
+      name({ heading: "The Julekalender: 9. december", episodeLabel: "Sæson 1, Episode 9" }),
+      "The Julekalender - 9. december - S01E09"
+    );
+    assert.equal(
+      name({ heading: "Fede tider - igen: Afsnit 12", episodeLabel: "Sæson 3, Episode 12" }),
+      "Fede tider - igen - Afsnit 12 - S03E12"
+    );
+    assert.equal(name({ heading: "Badehotellet", episodeLabel: "Sæson 10, Episode 1" }), "Badehotellet - S10E01");
+    assert.equal(name({ heading: "En film: Del 2", episodeLabel: null }), "En film - Del 2");
+    assert.equal(name(null), null);
+  });
+
+  test("a TV2 download prefers the player heading over the page title", async () => {
+    const env = loadBackground();
+    const TV2_PAGE = "https://play.tv2.dk/afspil/test";
+    env.activeTab = { id: 1, url: TV2_PAGE };
+    env.pageTitle = {
+      title: "TV 2 Play - Serier, nyheder og underholdning",
+      player: { heading: "The Julekalender: 9. december", episodeLabel: "Sæson 1, Episode 9" }
+    };
+    env.offscreenReply = async () => ({ ok: true, vtt: "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHej\n", cueCount: 1 });
+    const status = await env.bg.startTv2Extraction(1, TV2_PAGE, "https://cdn.akamaized.net/v/single.mpd");
+    assert.equal(status.srtFilename, "The Julekalender - 9. december - S01E09.srt");
+  });
+
+  test("names the file at download time if the heading was missing when it finished", async () => {
+    const env = loadBackground();
+    const TV2_PAGE = "https://play.tv2.dk/afspil/test";
+    env.activeTab = { id: 1, url: TV2_PAGE };
+    env.offscreenReply = async () => ({ ok: true, vtt: "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHej\n", cueCount: 1 });
+    const status = await env.bg.startTv2Extraction(1, TV2_PAGE, "https://cdn.akamaized.net/v/single.mpd");
+    assert.equal(status.srtFilename, "test.srt");
+
+    env.pageTitle = { title: "", player: { heading: "The Julekalender: 9. december", episodeLabel: "Sæson 1, Episode 9" } };
+    await env.bg.triggerDownload("srt");
+    assert.equal(env.downloads.at(-1).filename, "The Julekalender - 9. december - S01E09.srt");
+    assert.equal((await env.bg.getStatus(1)).srtFilename, "The Julekalender - 9. december - S01E09.srt");
+  });
+
+  test("uploaded files keep the uploaded name", async () => {
+    const env = loadBackground();
+    env.pageTitle = { title: "Borgen | DRTV" };
+    env.store["status:1"] = { state: "ready", pageUrl: DR_PAGE, hasFiles: true, srtFilename: "mine.srt" };
+    env.store["files:1"] = { vtt: "WEBVTT\n", srt: "" };
+    await env.bg.triggerDownload("srt");
+    assert.equal(env.downloads.at(-1).filename, "mine.srt");
+  });
+
   test("falls back to the URL slug when the page cannot be asked", async () => {
     const env = loadBackground();
     stubSegments(env, n => (n < 2 ? 200 : 404));

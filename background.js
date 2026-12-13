@@ -212,13 +212,30 @@ function cleanEpisodeTitle(title) {
   return text || null;
 }
 
-// Asks the page (subtitle-bridge.js in the top frame) for its title, so the
-// files can be named after the episode instead of the URL slug. Resolves to
-// null when the page cannot be asked or has no usable title.
-async function getEpisodeTitle(tabId) {
+// Builds "Title - S01E09" from TV2 Play's player heading ("The Julekalender:
+// 9. december", kept whole apart from file-name cleanup) and its episode
+// label's title attribute ("Sæson 1, Episode 9"). Returns null when the
+// heading is missing.
+function tv2PlayerEpisodeName(player) {
+  const heading = cleanEpisodeTitle(player?.heading);
+  if (!heading) return null;
+
+  const numbers = String(player.episodeLabel || "").match(/Sæson\s*(\d+)\D+?(\d+)/i);
+  if (!numbers) return heading;
+  return `${heading} - S${numbers[1].padStart(2, "0")}E${numbers[2].padStart(2, "0")}`;
+}
+
+// Asks the page (subtitle-bridge.js in the top frame) what the episode is
+// called, so the files can be named after it instead of the URL slug.
+// Resolves to { name, source } with source "player" (TV2's episode heading)
+// or "title" (document.title / og:title), or null when nothing usable.
+async function getEpisodeName(tabId) {
   try {
     const reply = await chrome.tabs.sendMessage(tabId, { type: "GET_PAGE_TITLE" }, { frameId: 0 });
-    return cleanEpisodeTitle(reply?.title) || cleanEpisodeTitle(reply?.ogTitle);
+    const fromPlayer = tv2PlayerEpisodeName(reply?.player);
+    if (fromPlayer) return { name: fromPlayer, source: "player" };
+    const fromTitle = cleanEpisodeTitle(reply?.title) || cleanEpisodeTitle(reply?.ogTitle);
+    return fromTitle ? { name: fromTitle, source: "title" } : null;
   } catch (error) {
     debug("could not read page title", error?.message || error);
     return null;
@@ -226,10 +243,11 @@ async function getEpisodeTitle(tabId) {
 }
 
 async function nameFilesAfterEpisode(tabId, status) {
-  const title = await getEpisodeTitle(tabId);
-  if (!title) return;
-  status.filename = `${title}.vtt`;
-  status.srtFilename = `${title}.srt`;
+  const episode = await getEpisodeName(tabId);
+  if (!episode) return;
+  status.filename = `${episode.name}.vtt`;
+  status.srtFilename = `${episode.name}.srt`;
+  status.nameSource = episode.source;
 }
 
 const SEGMENT_FETCH_ATTEMPTS = 3;
@@ -887,6 +905,12 @@ async function triggerDownload(format = "vtt") {
   }
 
   const status = await getStatus(tab.id);
+  // TV2's episode heading is part of the player overlay, which may not have
+  // been on the page when the file was finished; ask again now. Uploaded
+  // files (no candidate URL) keep the uploaded file's name.
+  if (status.candidateUrl && status.nameSource !== "player") {
+    await nameFilesAfterEpisode(tab.id, status);
+  }
   const files = status.hasFiles ? await getFiles(tab.id) : null;
   let text = isSrt ? files?.srt : files?.vtt;
   if (typeof files?.vtt === "string" && await getDialogueOnlySetting()) {

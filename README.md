@@ -7,7 +7,7 @@ A Manifest V3 Edge/Chrome extension that extracts subtitles from two Danish stre
 ## Chrome v1.5.0
 
 - **SRT only for now.** The popup offers a single **Download SRT** button. The VTT file is still built; set `SHOW_VTT_DOWNLOAD` in `popup.js` to `true` to show its button again.
-- **Files are named after the episode**, from the page title (e.g. `Borgen - Sæson 2 – Afsnit 3.srt`), falling back to the URL slug when the page has no usable title.
+- **Files are named after the episode.** On TV2 Play the name comes from the player's episode heading and its season/episode label (e.g. `The Julekalender - 9. december - S01E09.srt`); on DR TV from the page title (e.g. `Borgen - Sæson 2 – Afsnit 3.srt`). If the heading was not on the page when the file finished, it is looked up again when you download. Without a usable title the URL slug is used.
 - **Toolbar badge.** The icon shows a green `✓` once a tab's subtitles are ready and a red `!` when extraction failed.
 - **Try again.** A failed extraction can be rerun from the popup, from the subtitle URL or manifest it already found, without reloading the page.
 - **Dialogue only.** An option next to the download button leaves out sound descriptions (`[musik]`, `(DØR SMÆKKER)`), upper-case speaker labels (`PETER:`) and music-note-only lines. It is applied when downloading, so it can be switched on or off for a file that is already finished. It works by pattern matching, so an upper-case word followed by a colon at the start of a line (e.g. `OK:`) is also treated as a speaker label.
