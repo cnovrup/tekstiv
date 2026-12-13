@@ -2,10 +2,18 @@ const statusEl = document.getElementById("status");
 const actionsEl = document.getElementById("actions");
 const downloadVttButton = document.getElementById("download-vtt");
 const downloadSrtButton = document.getElementById("download-srt");
+const retryButton = document.getElementById("retry");
+const dialogueOnlyRow = document.getElementById("dialogue-only-row");
+const dialogueOnlyBox = document.getElementById("dialogue-only");
 const uploadBtn = document.getElementById("upload-btn");
 const injectFile = document.getElementById("inject-file");
 const uploadHint = document.getElementById("upload-hint");
-const DEBUG = true;
+const DEBUG = globalThis.TEKSTIV_DEBUG === true; // set in debug-config.js
+// VTT download is switched off for now: only the SRT button and filename are
+// shown. Set to true to bring the VTT button back (the background still
+// builds both files).
+const SHOW_VTT_DOWNLOAD = false;
+downloadVttButton.hidden = !SHOW_VTT_DOWNLOAD;
 let pollTimer = null;
 
 function debug(...args) {
@@ -25,7 +33,7 @@ function sendMessage(message) {
           type: message.type,
           error: chrome.runtime.lastError.message
         });
-        resolve({ state: "error", error: chrome.runtime.lastError.message });
+        resolve({ state: "error", error: chrome.runtime.lastError.message, messageFailed: true });
         return;
       }
 
@@ -35,9 +43,18 @@ function sendMessage(message) {
   });
 }
 
+// True once the finished subtitle files exist and can be downloaded. The
+// filenames and the download buttons are only shown in this state.
+function isDownloadable(status) {
+  return ["ready", "downloaded"].includes(status?.state) && status.hasFiles === true;
+}
+
 function render(status) {
   debug("render", status);
   actionsEl.hidden = true;
+  dialogueOnlyRow.hidden = true;
+  retryButton.hidden = true;
+  retryButton.disabled = false;
   downloadVttButton.disabled = false;
   downloadSrtButton.disabled = false;
   downloadVttButton.textContent = "Download VTT";
@@ -99,12 +116,16 @@ function render(status) {
   }
 
   if (status.state === "error") {
+    // Errors after a capture attempt stick until retried or the page reloads.
+    // Those have a candidate URL that the background can fetch again.
+    const canRetry = Boolean(status.candidateUrl);
     statusEl.innerHTML = renderPanel({
       tone: "error",
       title: "Could not make subtitle file",
-      subtitle: status.error || "Something went wrong.",
+      subtitle: (status.error || "Something went wrong.") + (canRetry ? " Try again, or reload the page." : ""),
       status
     });
+    retryButton.hidden = !canRetry;
     return;
   }
 
@@ -129,9 +150,10 @@ function renderPanel({ tone, spinning = false, title, subtitle, status = {} }) {
 }
 
 function renderMeta(status) {
+  if (!isDownloadable(status)) return "";
   const rows = [];
 
-  if (status.filename) {
+  if (SHOW_VTT_DOWNLOAD && status.filename) {
     rows.push(["VTT", status.filename]);
   }
 
@@ -154,9 +176,9 @@ function renderMeta(status) {
 }
 
 function showDownloadButtons(status) {
+  if (!isDownloadable(status)) return;
   actionsEl.hidden = false;
-  downloadVttButton.hidden = !status.dataUrl;
-  downloadSrtButton.hidden = !status.srtDataUrl;
+  dialogueOnlyRow.hidden = false;
 
   if (status.lastDownloadedFormat === "vtt") {
     downloadVttButton.textContent = "VTT again";
@@ -179,11 +201,17 @@ function escapeHtml(value) {
 async function refresh() {
   debug("polling status");
   const status = await sendMessage({ type: "GET_STATUS" });
+  // A failed poll (e.g. the service worker restarting) says nothing about the
+  // tab; keep showing the last status instead of flashing an error and hiding
+  // the download buttons. The next poll will catch up.
+  if (status?.messageFailed) return;
   render(status);
 }
 
 async function init() {
   debug("popup opened");
+  const stored = await chrome.storage.local.get("dialogueOnly");
+  dialogueOnlyBox.checked = stored.dialogueOnly === true;
   render(await sendMessage({ type: "START_LOOKING" }));
   pollTimer = setInterval(refresh, 700);
 }
@@ -200,6 +228,18 @@ downloadSrtButton.addEventListener("click", async () => {
   downloadSrtButton.disabled = true;
   statusEl.textContent = "Starting SRT download...";
   render(await sendMessage({ type: "DOWNLOAD_READY_FILE", format: "srt" }));
+});
+
+retryButton.addEventListener("click", async () => {
+  debug("retry button clicked");
+  retryButton.disabled = true;
+  render(await sendMessage({ type: "RETRY_EXTRACTION" }));
+});
+
+// Read by the background when a download is requested, so it applies to
+// files that are already finished too.
+dialogueOnlyBox.addEventListener("change", () => {
+  chrome.storage.local.set({ dialogueOnly: dialogueOnlyBox.checked });
 });
 
 uploadBtn.addEventListener("click", () => injectFile.click());

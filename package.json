@@ -1,0 +1,11 @@
+{
+  "name": "tekstiv",
+  "private": true,
+  "description": "Development tooling for the Tekstiv browser extension (the extension itself needs no build step).",
+  "scripts": {
+    "test": "node --test \"tests/*.test.js\""
+  },
+  "devDependencies": {
+    "jsdom": "24.1.3"
+  }
+}

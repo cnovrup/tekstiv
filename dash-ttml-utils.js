@@ -26,11 +26,12 @@ function childBaseUrl(element, inherited) {
   return inherited;
 }
 
+// Returns [{ time, duration }] in the SegmentTemplate's timescale units.
 function expandSegmentTimeline(segmentTemplate) {
   const timeline = firstChildByLocal(segmentTemplate, "SegmentTimeline");
   if (!timeline) throw new Error("Subtitle SegmentTemplate has no SegmentTimeline");
 
-  const times = [];
+  const segments = [];
   let currentTime = null;
   const entries = childrenByLocal(timeline, "S");
 
@@ -54,12 +55,12 @@ function expandSegmentTimeline(segmentTemplate) {
     }
 
     for (let i = 0; i <= repeat; i += 1) {
-      times.push(currentTime);
+      segments.push({ time: currentTime, duration });
       currentTime += duration;
     }
   });
 
-  return times;
+  return segments;
 }
 
 function findSubtitleTracks(root, mpdUrl) {
@@ -93,11 +94,15 @@ function findSubtitleTracks(root, mpdUrl) {
         const media = segmentTemplate.getAttribute("media");
         if (!initialization || !media) continue;
 
+        const segments = expandSegmentTimeline(segmentTemplate);
         tracks.push({
           language,
           representationId,
           mediaTemplate: media,
-          times: expandSegmentTimeline(segmentTemplate),
+          times: segments.map(segment => segment.time),
+          segments,
+          timescale: Number.parseInt(segmentTemplate.getAttribute("timescale") || "1", 10) || 1,
+          presentationTimeOffset: Number.parseInt(segmentTemplate.getAttribute("presentationTimeOffset") || "0", 10) || 0,
           baseUrl: representationBase
         });
       }
@@ -136,7 +141,8 @@ function pad(value, size = 2) {
   return String(value).padStart(size, "0");
 }
 
-function formatTtmlTime(seconds) {
+// HH:MM:SS.mmm — valid as both a TTML clock time and a WebVTT timestamp.
+function formatTimestamp(seconds) {
   const milliseconds = Math.max(0, Math.round(seconds * 1000));
   const hours = Math.floor(milliseconds / 3_600_000);
   const minutes = Math.floor((milliseconds % 3_600_000) / 60_000);

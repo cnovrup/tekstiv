@@ -2,7 +2,7 @@
   if (window.__subHunterBridge) return;
   window.__subHunterBridge = true;
 
-  const DEBUG = true;
+  const DEBUG = globalThis.TEKSTIV_DEBUG === true; // set in debug-config.js
 
   const debug = (...args) => {
     if (DEBUG) console.log("[DR VTT bridge]", ...args);
@@ -14,6 +14,51 @@
 
   debug("bridge loaded", location.href);
 
+  // A new top-level document means the page was loaded or reloaded: let the
+  // background forget this tab's previous subtitle result.
+  if (window === window.top) {
+    chrome.runtime.sendMessage({ type: "PAGE_LOADED" }, () => {
+      if (chrome.runtime.lastError) warn("PAGE_LOADED not delivered", chrome.runtime.lastError.message);
+    });
+  }
+
+  // TV2 Play's player shows the episode as a heading ("The Julekalender:
+  // 9. december") above a label row whose first item is
+  // <span title="Sæson 1, Episode 9">S1:E9</span>. The class names are
+  // generated, so labels are found by their title attribute and the heading
+  // is the element right before the label row. Episode lists elsewhere on the
+  // page may use the same labels, so the one sharing the deepest ancestor
+  // with the video (i.e. sitting in the player) wins.
+  function depth(node) {
+    let count = 0;
+    for (let current = node; current; current = current.parentNode) count += 1;
+    return count;
+  }
+
+  function commonAncestorDepth(a, b) {
+    for (let current = a; current; current = current.parentNode) {
+      if (current.contains(b)) return depth(current);
+    }
+    return 0;
+  }
+
+  function readTv2PlayerHeading() {
+    const video = [...document.querySelectorAll("video")]
+      .sort((a, b) => (b.duration || 0) - (a.duration || 0))[0] ?? null;
+    let best = null;
+    let bestDepth = -1;
+    for (const episodeLabel of document.querySelectorAll('span[title^="Sæson"]')) {
+      const heading = episodeLabel.parentElement?.previousElementSibling;
+      if (!heading?.textContent.trim()) continue;
+      const closeness = video ? commonAncestorDepth(episodeLabel, video) : 0;
+      if (closeness > bestDepth) {
+        best = { heading: heading.textContent.trim(), episodeLabel: episodeLabel.getAttribute("title") };
+        bestDepth = closeness;
+      }
+    }
+    return best;
+  }
+
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.type === "TV2_INJECT_SUBTITLES") {
       debug("forwarding custom cues to TV2 subtitle injector", {
@@ -22,6 +67,17 @@
       });
       window.postMessage({ __tv2InjectorCues: true, cues: message.cues, label: message.label }, "*");
       sendResponse({ ok: true });
+      return true;
+    }
+
+    // Background asks for the page title to name the subtitle files after the
+    // episode. It sends this to the top frame only.
+    if (message?.type === "GET_PAGE_TITLE") {
+      sendResponse({
+        title: document.title,
+        ogTitle: document.querySelector('meta[property="og:title"]')?.content || "",
+        player: readTv2PlayerHeading()
+      });
       return true;
     }
 

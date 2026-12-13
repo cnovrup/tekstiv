@@ -2,7 +2,7 @@
   if (window.__subHunter) return;
   window.__subHunter = true;
 
-  const DEBUG = true;
+  const DEBUG = globalThis.TEKSTIV_DEBUG === true; // set in debug-config.js
 
   const debug = (...args) => {
     if (DEBUG) console.log("[DR VTT hunter]", ...args);
@@ -49,18 +49,18 @@
     });
 
     // Pretty console log
-    console.groupCollapsed(
-      `%c[SUB:${source}]%c ${hit.method} ${url}`,
-      'color:#fff;background:#cf222e;padding:2px 6px;border-radius:3px;font-weight:bold',
-      ''
-    );
-    
-    
-    if (hit.status !== undefined) console.log('Status:', hit.status);
-    if (hit.initiator) console.log('Initiator:', hit.initiator);
-    if (hit.stack) console.log('Stack:', hit.stack);
-    else console.trace();
-    console.groupEnd();
+    if (DEBUG) {
+      console.groupCollapsed(
+        `%c[SUB:${source}]%c ${hit.method} ${url}`,
+        'color:#fff;background:#cf222e;padding:2px 6px;border-radius:3px;font-weight:bold',
+        ''
+      );
+      if (hit.status !== undefined) console.log('Status:', hit.status);
+      if (hit.initiator) console.log('Initiator:', hit.initiator);
+      if (hit.stack) console.log('Stack:', hit.stack);
+      else console.trace();
+      console.groupEnd();
+    }
 
     // Notify the isolated content script (via window.postMessage) so it can
     // forward to the popup. We can't call chrome.* APIs from MAIN world.
@@ -94,67 +94,17 @@
       return xhr;
     }
     PatchedXHR.prototype = OrigXHR.prototype;
+    // Inherit static members (XMLHttpRequest.DONE etc.) so page code comparing
+    // readyState against them keeps working.
+    Object.setPrototypeOf(PatchedXHR, OrigXHR);
     window.XMLHttpRequest = PatchedXHR;
   }
 
-  // 3. Worker fetch/xhr
-  const OrigWorker = window.Worker;
-  if (OrigWorker) {
-    debug("Worker hook installed");
-    const inject = `
-      (function() {
-        const _f = self.fetch;
-        if (_f) {
-          self.fetch = function(...a) {
-            const url = typeof a[0] === 'string' ? a[0] : a[0]?.url;
-            if (url && /\\.vtt|webvtt|subtitle|caption|single\\.mpd/i.test(url)) {
-              self.postMessage({ __sub: true, src: 'worker-fetch', url, method: a[1]?.method || 'GET', stack: new Error().stack });
-            }
-            return _f.apply(this, a);
-          };
-        }
-        const _X = self.XMLHttpRequest;
-        if (_X) {
-          self.XMLHttpRequest = function() {
-            const x = new _X(), o = x.open;
-            x.open = function(m, u, ...r) {
-              if (u && /\\.vtt|webvtt|subtitle|caption|single\\.mpd/i.test(u)) {
-                self.postMessage({ __sub: true, src: 'worker-xhr', url: u, method: m, stack: new Error().stack });
-              }
-              return o.call(this, m, u, ...r);
-            };
-            return x;
-          };
-        }
-      })();
-    `;
+  // Requests made from Web Workers are not hooked here: wrapping workers broke
+  // module workers and relative imports, and the background's webRequest
+  // listeners already see worker-initiated requests.
 
-    function PatchedWorker(scriptUrl, opts) {
-      try {
-        const absUrl = new URL(scriptUrl, location.href).href;
-        const blob = new Blob(
-          [inject + `\nimportScripts(${JSON.stringify(absUrl)});`],
-          { type: 'application/javascript' }
-        );
-        const w = new OrigWorker(URL.createObjectURL(blob), opts);
-        w.addEventListener('message', (e) => {
-          if (e.data?.__sub) {
-            recordHit(e.data.src, e.data.url, { method: e.data.method, stack: e.data.stack });
-            e.stopImmediatePropagation();
-          }
-        });
-        return w;
-      } catch {
-        // Fall back to native worker if blob trick fails (e.g. strict CSP)
-        warn("worker wrapping failed; falling back to native worker", scriptUrl);
-        return new OrigWorker(scriptUrl, opts);
-      }
-    }
-    PatchedWorker.prototype = OrigWorker.prototype;
-    window.Worker = PatchedWorker;
-  }
-
-  // 4. PerformanceObserver - native browser fetches
+  // 3. PerformanceObserver - native browser fetches
   if (typeof PerformanceObserver !== 'undefined') {
     try {
       const observer = new PerformanceObserver((list) => {
@@ -188,6 +138,5 @@
     }
   });
 
-  console.log('%c[DR VTT hunter] armed - watching for subtitle requests', 'color:#cf222e;font-weight:bold');
-  debug("armed on page", location.href);
+  debug("armed on page - watching for subtitle requests", location.href);
 })();

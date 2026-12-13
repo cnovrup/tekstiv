@@ -4,12 +4,13 @@
 // replacement text instead of the original captions.
 //
 // Uses findSubtitleTracks / substituteTemplate / parseTtmlTime / byteDecoder /
-// formatTtmlTime from dash-ttml-utils.js (loaded first, see manifest.json).
+// formatTimestamp / localName from dash-ttml-utils.js (loaded first, see
+// manifest.json).
 (function tv2SubtitleInjector() {
   if (window.__tv2SubInjector) return;
   window.__tv2SubInjector = true;
 
-  const DEBUG = true;
+  const DEBUG = globalThis.TEKSTIV_DEBUG === true; // set in debug-config.js
   const debug = (...args) => { if (DEBUG) console.log("[TV2 injector]", ...args); };
   const warn = (...args) => { if (DEBUG) console.warn("[TV2 injector]", ...args); };
 
@@ -20,8 +21,16 @@
   let customCues = null;
 
   // Exact segment URLs (as produced by substituteTemplate) that the current
-  // manifest says are subtitle fragments, rebuilt each time a manifest loads.
-  let subtitleUrlIndex = new Set();
+  // manifest says are subtitle fragments, mapped to the time window each one
+  // covers ({ start, end } in seconds), rebuilt each time a manifest loads.
+  let subtitleUrlIndex = new Map();
+
+  // Whether the manifest-derived segment windows line up with the times used
+  // inside the TTML. Checked against every segment that carries original cues;
+  // if they ever disagree (e.g. an unexpected timeline offset), fall back to
+  // windows derived from the original cues only.
+  let manifestWindowsTrusted = true;
+  const WINDOW_TOLERANCE_SECONDS = 1;
 
   function resolveUrl(url) {
     try {
@@ -40,14 +49,19 @@
       }
 
       const tracks = findSubtitleTracks(doc.documentElement, mpdUrl);
-      const next = new Set();
+      const next = new Map();
       for (const track of tracks) {
-        for (const time of track.times) {
+        for (const { time, duration } of track.segments) {
           const relative = substituteTemplate(track.mediaTemplate, track.representationId, time);
-          next.add(resolveUrl(new URL(relative, track.baseUrl).href));
+          const start = (time - track.presentationTimeOffset) / track.timescale;
+          next.set(resolveUrl(new URL(relative, track.baseUrl).href), {
+            start,
+            end: start + duration / track.timescale
+          });
         }
       }
       subtitleUrlIndex = next;
+      manifestWindowsTrusted = true;
       debug("subtitle URL index rebuilt", { tracks: tracks.length, urls: subtitleUrlIndex.size });
     } catch (error) {
       warn("failed to parse manifest for subtitle injection", error);
@@ -195,25 +209,38 @@
     const doc = new DOMParser().parseFromString(originalTtmlText, "application/xml");
     if (doc.querySelector("parsererror")) return null;
 
-    const body = [...doc.getElementsByTagName("*")].find(el => localName(el) === "body");
-    if (!body) return null;
+    // Segments covering silent stretches may have an empty <body/> or none at
+    // all; create body > div in the root's namespace so the new <p> elements
+    // land somewhere valid (TTML only allows <div> directly inside <body>).
+    const root = doc.documentElement;
+    const ns = root.namespaceURI;
+    const tag = name => (root.prefix ? `${root.prefix}:${name}` : name);
 
-    const container = [...body.getElementsByTagName("*")].find(el => localName(el) === "div") || body;
-    const ns = container.namespaceURI;
-    const pTag = container.prefix ? `${container.prefix}:p` : "p";
-    const brTag = container.prefix ? `${container.prefix}:br` : "br";
+    let body = [...doc.getElementsByTagName("*")].find(el => localName(el) === "body");
+    if (!body) {
+      body = doc.createElementNS(ns, tag("body"));
+      root.appendChild(body);
+    }
+
+    let container = [...body.getElementsByTagName("*")].find(el => localName(el) === "div");
+    if (!container) {
+      container = doc.createElementNS(ns, tag("div"));
+      body.appendChild(container);
+    }
+    const pTag = tag("p");
+    const brTag = tag("br");
 
     [...container.getElementsByTagName("*")]
       .filter(el => localName(el) === "p")
       .forEach(p => p.remove());
 
     for (const cue of cues) {
-      const p = doc.createElementNS(ns, pTag);
-      p.setAttribute("begin", formatTtmlTime(cue.start));
-      p.setAttribute("end", formatTtmlTime(cue.end));
+      const p = doc.createElementNS(container.namespaceURI, pTag);
+      p.setAttribute("begin", formatTimestamp(cue.start));
+      p.setAttribute("end", formatTimestamp(cue.end));
 
       cue.text.split("\n").forEach((line, index) => {
-        if (index > 0) p.appendChild(doc.createElementNS(ns, brTag));
+        if (index > 0) p.appendChild(doc.createElementNS(container.namespaceURI, brTag));
         p.appendChild(doc.createTextNode(line));
       });
 
@@ -230,12 +257,36 @@
     return byteDecoder.decode(new Uint8Array(buffer, mdatBox.start + mdatBox.headerSize, mdatBox.size - mdatBox.headerSize));
   }
 
-  function replaceSubtitleSegment(buffer) {
+  // Picks the time window a segment covers. The manifest window is preferred:
+  // it spans the whole segment, whereas the original cues may cover only part
+  // of it (or nothing, in silent stretches). It is cross-checked against the
+  // original cues whenever there are any.
+  function chooseSegmentWindow(manifestWindow, cueWindow) {
+    if (manifestWindow && cueWindow && manifestWindowsTrusted) {
+      // Overlap rather than containment: an original cue crossing a segment
+      // boundary may legitimately start before the segment does.
+      const consistent =
+        cueWindow.end > manifestWindow.start - WINDOW_TOLERANCE_SECONDS &&
+        cueWindow.start < manifestWindow.end + WINDOW_TOLERANCE_SECONDS;
+      if (!consistent) {
+        manifestWindowsTrusted = false;
+        warn("manifest segment times do not match TTML cue times; falling back to cue-derived windows", {
+          manifestWindow,
+          cueWindow
+        });
+      }
+    }
+
+    if (manifestWindow && manifestWindowsTrusted) return manifestWindow;
+    return cueWindow;
+  }
+
+  function replaceSubtitleSegment(buffer, manifestWindow) {
     const mdat = findTopBox(buffer, "mdat");
     if (!mdat) return null;
 
     const originalTtml = extractTtmlDocument(buffer, mdat);
-    const window_ = extractTtmlWindow(originalTtml);
+    const window_ = chooseSegmentWindow(manifestWindow, extractTtmlWindow(originalTtml));
     if (!window_) return null;
 
     const overlapping = customCues
@@ -255,12 +306,12 @@
 
   // --- fetch / XHR interception ----------------------------------------------
 
-  async function interceptSubtitleFetch(url, originalResponse) {
+  async function interceptSubtitleFetch(url, manifestWindow, originalResponse) {
     if (!originalResponse.ok) return originalResponse;
 
     try {
       const buffer = await originalResponse.clone().arrayBuffer();
-      const replaced = replaceSubtitleSegment(buffer);
+      const replaced = replaceSubtitleSegment(buffer, manifestWindow);
       if (!replaced) return originalResponse;
 
       debug("replaced subtitle segment", url);
@@ -292,8 +343,9 @@
       }
 
       if (requestUrl && customCues && subtitleUrlIndex.has(resolveUrl(requestUrl))) {
+        const manifestWindow = subtitleUrlIndex.get(resolveUrl(requestUrl));
         const response = await origFetch.apply(this, args);
-        return interceptSubtitleFetch(requestUrl, response);
+        return interceptSubtitleFetch(requestUrl, manifestWindow, response);
       }
 
       return origFetch.apply(this, args);
@@ -331,7 +383,7 @@
           }
           if (!buffer) return;
 
-          const replaced = replaceSubtitleSegment(buffer);
+          const replaced = replaceSubtitleSegment(buffer, subtitleUrlIndex.get(resolveUrl(requestUrl)));
           if (!replaced) return;
 
           debug("replaced subtitle segment via XHR", requestUrl);
@@ -350,6 +402,9 @@
       return xhr;
     }
     PatchedXHR.prototype = OrigXHR.prototype;
+    // Inherit static members (XMLHttpRequest.DONE etc.) so page code comparing
+    // readyState against them keeps working.
+    Object.setPrototypeOf(PatchedXHR, OrigXHR);
     window.XMLHttpRequest = PatchedXHR;
     debug("XHR hook installed");
   }

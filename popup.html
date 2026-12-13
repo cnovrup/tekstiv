@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>DR TV &amp; TV2 Play VTT Downloader</title>
+  <title>Tekstiv</title>
   <style>
     body {
       width: 310px;
@@ -76,14 +76,29 @@
       cursor: default;
       opacity: 0.55;
     }
+    /* Author display rules (like .actions' flex) override the hidden
+       attribute's default display:none, so restore it explicitly. */
+    [hidden] {
+      display: none !important;
+    }
     .actions {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
+      display: flex;
       gap: 8px;
       margin-top: 12px;
     }
     .actions button {
+      flex: 1;
       margin-top: 0;
+    }
+    .option {
+      display: flex;
+      gap: 8px;
+      align-items: flex-start;
+      margin-top: 10px;
+      cursor: pointer;
+    }
+    .option input {
+      margin: 2px 0 0;
     }
     .secondary {
       background: #f1f3f4;
@@ -152,25 +167,31 @@
   </style>
 </head>
 <body>
-  <h1>DR TV &amp; TV2 Play Downloader</h1>
+  <h1>Tekstiv</h1>
   <div class="card">
     <div id="status" class="muted">Looking for subtitles...</div>
     <div id="actions" class="actions" hidden>
-      <button id="download-vtt">Download VTT</button>
+      <button id="download-vtt" hidden>Download VTT</button>
       <button id="download-srt">Download SRT</button>
     </div>
+    <label id="dialogue-only-row" class="option" hidden>
+      <input type="checkbox" id="dialogue-only">
+      <span>Dialogue only <span class="muted">— leave out sound descriptions and speaker names</span></span>
+    </label>
+    <button id="retry" class="secondary" type="button" hidden>Try again</button>
   </div>
   <div class="divider">or</div>
   <div class="card">
     <div class="upload-row">
       <div>
-        <div class="status-title">Use subtitle file</div>
-        <div class="muted" id="upload-hint">Upload a .vtt or .srt file — on TV2 Play this replaces the player's own captions live</div>
+        <div class="status-title">Use custom subtitles</div>
+        <div class="muted" id="upload-hint"></div>
       </div>
       <button id="upload-btn" class="secondary upload-btn-inline" type="button">Choose…</button>
     </div>
     <input type="file" id="inject-file" accept=".vtt,.srt" hidden>
   </div>
+  <script src="debug-config.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>
